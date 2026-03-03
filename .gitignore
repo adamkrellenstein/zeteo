@@ -8,3 +8,5 @@ build/
 *.zeteo/
 .pytest_cache/
 *.egg
+
+.claude/settings.local.json 
