@@ -57,10 +57,7 @@ def search_bm25(
     # Collect results from each expansion
     seen: dict[int, SearchResult] = {}
 
-    for strategy, expanded_query in expanded.items():
-        column = "folded" if strategy == "folded" else "raw"
-        hits = db.search_bm25(expanded_query, column=column, limit=limit, scale=scale)
-
+    def _add_hits(hits: list[tuple[int, float]]) -> None:
         for chunk_id, score in hits:
             if chunk_id not in seen:
                 chunk = db.get_chunk_by_id(chunk_id)
@@ -83,6 +80,11 @@ def search_bm25(
                 if score < seen[chunk_id].bm25_score:
                     seen[chunk_id].bm25_score = score
                     seen[chunk_id].final_score = score
+
+    for strategy, expanded_query in expanded.items():
+        column = "folded" if strategy == "folded" else "raw"
+        hits = db.search_bm25(expanded_query, column=column, limit=limit, scale=scale)
+        _add_hits(hits)
 
     # Sort by score (FTS5 bm25 is negative, more negative = better match)
     results = sorted(seen.values(), key=lambda r: r.bm25_score)

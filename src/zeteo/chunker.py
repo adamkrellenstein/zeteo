@@ -72,15 +72,19 @@ def _find_structural_boundaries(text: str) -> list[int]:
     return sorted(positions)
 
 
-def _split_at_boundaries(text: str, boundaries: list[int]) -> list[str]:
-    """Split text at the given character positions."""
+def _split_at_boundaries(text: str, boundaries: list[int]) -> list[tuple[str, int, int]]:
+    """Split text at the given character positions.
+
+    Returns list of (segment_text, start_char, end_char) with positions in the
+    original text so we never need text.find() for line-range computation.
+    """
     segments = []
     for i in range(len(boundaries)):
         start = boundaries[i]
         end = boundaries[i + 1] if i + 1 < len(boundaries) else len(text)
         seg = text[start:end]
         if seg.strip():
-            segments.append(seg)
+            segments.append((seg, start, end))
     return segments
 
 
@@ -113,20 +117,20 @@ def chunk_adaptive(
 
     chunks: list[Chunk] = []
 
-    # Pack segments into chunks
+    # Pack segments into chunks, tracking char offsets for accurate line mapping
     current_parts: list[str] = []
+    current_offsets: list[tuple[int, int]] = []  # (start_char, end_char) in original text
     current_tokens = 0
 
     def _flush():
-        nonlocal current_parts, current_tokens
+        nonlocal current_parts, current_offsets, current_tokens
         if not current_parts:
             return
         chunk_text = "\n\n".join(current_parts)
         tok_count = estimate_tokens(chunk_text, cpt)
 
-        # Find line range
-        chunk_start_char = text.find(current_parts[0])
-        chunk_end_char = text.find(current_parts[-1]) + len(current_parts[-1])
+        chunk_start_char = current_offsets[0][0]
+        chunk_end_char = current_offsets[-1][1]
         sl = _char_to_line(chunk_start_char, line_offsets, start_line)
         el = _char_to_line(chunk_end_char - 1, line_offsets, start_line)
 
@@ -138,22 +142,24 @@ def chunk_adaptive(
             token_count=tok_count,
         ))
         current_parts = []
+        current_offsets = []
         current_tokens = 0
 
-    for seg in segments:
-        seg_tokens = estimate_tokens(seg, cpt)
+    for seg_text, seg_start, seg_end in segments:
+        seg_tokens = estimate_tokens(seg_text, cpt)
 
         # If single segment exceeds max, split it with sliding window
         if seg_tokens > max_tok:
             _flush()
             sub_chunks = chunk_sliding_window(
-                seg,
+                seg_text,
                 start_line,
                 line_offsets,
                 window_tokens=target,
                 overlap_tokens=overlap,
                 chars_per_token=cpt,
                 scale=scale,
+                char_offset=seg_start,
             )
             chunks.extend(sub_chunks)
             continue
@@ -162,7 +168,8 @@ def chunk_adaptive(
         if current_tokens + seg_tokens > target and current_tokens >= min_tok:
             _flush()
 
-        current_parts.append(seg.strip())
+        current_parts.append(seg_text.strip())
+        current_offsets.append((seg_start, seg_end))
         current_tokens += seg_tokens
 
     _flush()
@@ -177,8 +184,13 @@ def chunk_sliding_window(
     overlap_tokens: int = 64,
     chars_per_token: float = 4.0,
     scale: Literal["fine", "coarse"] = "fine",
+    char_offset: int = 0,
 ) -> list[Chunk]:
-    """Sliding-window chunker: fixed-size overlapping windows."""
+    """Sliding-window chunker: fixed-size overlapping windows.
+
+    char_offset: offset of text[0] in the full document (non-zero when
+    called on a sub-segment from the adaptive chunker).
+    """
     window_chars = int(window_tokens * chars_per_token)
     overlap_chars = int(overlap_tokens * chars_per_token)
     stride = max(1, window_chars - overlap_chars)
@@ -191,8 +203,8 @@ def chunk_sliding_window(
         chunk_text = text[pos:end].strip()
 
         if chunk_text:
-            sl = _char_to_line(pos, line_offsets, start_line)
-            el = _char_to_line(end - 1, line_offsets, start_line)
+            sl = _char_to_line(char_offset + pos, line_offsets, start_line)
+            el = _char_to_line(char_offset + end - 1, line_offsets, start_line)
             tok_count = estimate_tokens(chunk_text, chars_per_token)
 
             chunks.append(Chunk(

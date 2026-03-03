@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json as json_mod
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -13,17 +14,44 @@ from zeteo import __version__
 
 log = logging.getLogger(__name__)
 
-SUBCOMMANDS = {"search", "index", "status", "rebuild"}
+# ANSI escape codes
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_DIM = "\033[2m"
+_RED = "\033[31m"
+_GREEN = "\033[32m"
+_MAGENTA = "\033[35m"
+_BOLD_RED = "\033[1;31m"
 
 
-class ZeteoGroup(click.Group):
-    """Custom group that treats unrecognized first args as implicit search."""
+def _c(text: str, code: str, color: bool) -> str:
+    if not color:
+        return text
+    return f"{code}{text}{_RESET}"
 
-    def parse_args(self, ctx, args):
-        # If first arg isn't a known subcommand or flag, treat as implicit search
-        if args and args[0] not in SUBCOMMANDS and not args[0].startswith("-"):
-            args = ["search"] + args
-        return super().parse_args(ctx, args)
+
+def _build_highlight_re(query: str) -> re.Pattern | None:
+    """Build a regex matching query terms (plus folded variants) for highlighting."""
+    from zeteo.expansion import fold_diacritics
+
+    words = query.split()
+    if not words:
+        return None
+    terms: set[str] = set()
+    for w in words:
+        terms.add(re.escape(w))
+        folded = fold_diacritics(w)
+        if folded != w:
+            terms.add(re.escape(folded))
+    # longest first so "transcendental aesthetic" beats "transcendental"
+    pattern = "|".join(sorted(terms, key=len, reverse=True))
+    return re.compile(f"({pattern})", re.IGNORECASE)
+
+
+def _highlight(line: str, pat: re.Pattern | None, color: bool) -> str:
+    if not color or pat is None:
+        return line
+    return pat.sub(lambda m: _c(m.group(), _BOLD_RED, True), line)
 
 
 def _setup_logging(verbose: bool = False) -> None:
@@ -31,22 +59,37 @@ def _setup_logging(verbose: bool = False) -> None:
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
 
 
-def _get_context_lines(file_path: str, start_line: int, end_line: int, context: int) -> list[str]:
+def _get_context_lines(
+    file_path: str, start_line: int, end_line: int, context: int,
+    pat: re.Pattern | None = None, color: bool = False,
+) -> list[str]:
     """Read original file lines with context around a hit."""
     try:
         lines = Path(file_path).read_text().splitlines()
     except OSError:
         return []
+    chunk_size = end_line - start_line + 1
+    max_excerpt = 2 * context + 1  # e.g. 5 lines with default context=2
     ctx_start = max(0, start_line - 1 - context)
-    ctx_end = min(len(lines), end_line + context)
+    if chunk_size <= max_excerpt:
+        ctx_end = min(len(lines), end_line + context)
+    else:
+        ctx_end = min(len(lines), start_line - 1 + max_excerpt)
     result = []
     for i in range(ctx_start, ctx_end):
-        prefix = ">" if start_line - 1 <= i < end_line else " "
-        result.append(f"{prefix} {i + 1:>6} | {lines[i]}")
+        is_match = start_line - 1 <= i < end_line
+        prefix = _c(">", _BOLD, color) if is_match else " "
+        lineno = _c(f"{i + 1:>6}", _GREEN, color)
+        sep = _c("|", _DIM, color)
+        content = _highlight(lines[i], pat, color) if is_match else lines[i]
+        result.append(f"{prefix} {lineno} {sep} {content}")
+    if chunk_size > max_excerpt:
+        omitted = chunk_size - max_excerpt
+        result.append(_c(f"         ... ({omitted} more lines)", _DIM, color))
     return result
 
 
-def _format_result(r, context: int = 2) -> str:
+def _format_result(r, context: int = 2, query: str = "", color: bool = False) -> str:
     """Format a single search result for human display."""
     rel_path = r.file_path
     try:
@@ -54,7 +97,8 @@ def _format_result(r, context: int = 2) -> str:
     except ValueError:
         pass
 
-    parts = [f"{rel_path}:{r.start_line}-{r.end_line}"]
+    loc = f"{rel_path}:{r.start_line}-{r.end_line}"
+    parts = [_c(loc, _MAGENTA, color)]
 
     scores = []
     if r.bm25_score:
@@ -66,10 +110,13 @@ def _format_result(r, context: int = 2) -> str:
     if r.li_score:
         scores.append(f"li={r.li_score:.4f}")
     if scores:
-        parts.append("  " + "  ".join(scores))
+        parts.append(_c("  " + "  ".join(scores), _DIM, color))
 
+    pat = _build_highlight_re(query) if query else None
     if context > 0:
-        ctx_lines = _get_context_lines(r.file_path, r.start_line, r.end_line, context)
+        ctx_lines = _get_context_lines(
+            r.file_path, r.start_line, r.end_line, context, pat=pat, color=color,
+        )
         if ctx_lines:
             parts.append("")
             parts.extend(ctx_lines)
@@ -95,15 +142,14 @@ def _result_to_dict(r) -> dict:
     }
 
 
-@click.group(cls=ZeteoGroup)
+@click.group()
 @click.version_option(version=__version__)
 def main():
     """zeteo — offline, cross-lingual search for text files.
 
     \b
     Usage:
-      zeteo "query" path/to/file-or-dir
-      zeteo search "query" path --k 30
+      zeteo search "query" path/to/file-or-dir
       zeteo index path
       zeteo status path
       zeteo rebuild path
@@ -121,9 +167,10 @@ def main():
 @click.option("--no-bm25", is_flag=True, help="Disable BM25.")
 @click.option("--no-dense", is_flag=True, help="Disable dense retrieval.")
 @click.option("--no-li", is_flag=True, help="Disable late-interaction reranking.")
+@click.option("--color", type=click.Choice(["auto", "always", "never"]), default="auto", help="Color output.")
 @click.option("--index-dir", type=click.Path(), default=None, help="Override index directory location.")
 @click.option("-v", "--verbose", is_flag=True, help="Verbose logging.")
-def search(query, path, top_k, context_lines, json_output, candidates, strategies, no_bm25, no_dense, no_li, index_dir, verbose):
+def search(query, path, top_k, context_lines, json_output, candidates, strategies, no_bm25, no_dense, no_li, color, index_dir, verbose):
     """Search indexed files for a query."""
     _setup_logging(verbose)
     from zeteo.index import IndexManager
@@ -198,6 +245,8 @@ def search(query, path, top_k, context_lines, json_output, candidates, strategie
     deduped = deduplicate_results(fused)
     diversified = mmr_diversify(deduped, limit=top_k)
 
+    use_color = color == "always" or (color == "auto" and sys.stdout.isatty())
+
     if json_output:
         output = [_result_to_dict(r) for r in diversified]
         click.echo(json_mod.dumps(output, indent=2))
@@ -205,7 +254,7 @@ def search(query, path, top_k, context_lines, json_output, candidates, strategie
         for i, r in enumerate(diversified):
             if i > 0:
                 click.echo("")
-            click.echo(_format_result(r, context=context_lines))
+            click.echo(_format_result(r, context=context_lines, query=query, color=use_color))
 
     mgr.db.close()
 

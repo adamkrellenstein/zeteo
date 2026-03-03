@@ -61,9 +61,10 @@ def _maxsim_score(
     max_sims = sim_matrix.max(axis=1)
 
     if weights is not None:
-        # Normalize weights to sum to 1
-        w = weights / (weights.sum() + 1e-8)
-        return float((max_sims * w).sum())
+        # Weight by IDF but normalize by number of tokens (not weight sum)
+        # so the score reflects how much the high-IDF tokens match
+        w = weights / (weights.mean() + 1e-8)  # mean-normalize: avg weight = 1
+        return float((max_sims * w).mean())
     else:
         return float(max_sims.mean())
 
@@ -126,29 +127,34 @@ def rerank_late_interaction(
         return candidates
     query_vecs = query_vecs_list[0]
 
-    # IDF weights (approximate: use token frequency across candidates)
+    # IDF weights: compute per-subword-token using the model tokenizer
     weights = None
     if use_idf:
-        # Tokenize query roughly
-        query_tokens = query.lower().split()
-        # Count document frequency across candidates
+        from zeteo.embed import _get_model
+
+        model = _get_model()
+        tokenizer = model.tokenizer
+        encoded = tokenizer(query, add_special_tokens=True)
+        # Skip CLS and SEP (get_colbert_vecs also strips them)
+        token_ids = encoded["input_ids"][1:-1]
+        subtokens = [tokenizer.decode([tid]).strip().lower() for tid in token_ids]
+
+        # Document frequency: how many candidates contain each subtoken
         doc_freq: dict[str, int] = Counter()
         for r in candidates:
-            tokens_in_doc = set(r.text.lower().split())
-            for qt in query_tokens:
-                if qt in tokens_in_doc:
-                    doc_freq[qt] += 1
-        weights = _compute_idf_weights(query_tokens, dict(doc_freq), len(candidates))
+            doc_lower = r.text.lower()
+            for st in set(subtokens):
+                if st and st in doc_lower:
+                    doc_freq[st] += 1
+        weights = _compute_idf_weights(subtokens, dict(doc_freq), len(candidates))
 
-        # Match weights to query_vecs length (one weight per token vector)
-        # Since tokenizer may produce different count than split(), interpolate
+        # Verify alignment with query_vecs (should match since both skip CLS/SEP)
         if len(weights) != query_vecs.shape[0]:
-            if len(weights) > 0:
-                # Spread weights across token vectors
-                indices = np.linspace(0, len(weights) - 1, query_vecs.shape[0])
-                weights = np.interp(indices, np.arange(len(weights)), weights)
-            else:
-                weights = None
+            log.debug(
+                "IDF weight count (%d) != query_vecs count (%d), disabling IDF",
+                len(weights), query_vecs.shape[0],
+            )
+            weights = None
 
     # Score each candidate
     for result in candidates:

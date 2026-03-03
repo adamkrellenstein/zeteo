@@ -15,16 +15,14 @@ First search triggers a one-time ~1.1GB model download (BGE-M3).
 ## Usage
 
 ```bash
-# Search a file or directory (auto-indexes on first use)
-zeteo "transcendental aesthetic" kant.txt
-zeteo "φύσις" ./corpus/
-
-# Explicit subcommands
+zeteo search "transcendental aesthetic" kant.txt
+zeteo search "φύσις" ./corpus/
 zeteo index ./corpus           # build index
-zeteo search "natura" ./corpus # search
 zeteo status ./corpus          # index info
 zeteo rebuild ./corpus         # full re-index
 ```
+
+First search against a path auto-indexes it.
 
 Output shows `path:start_line-end_line`, scores, and an excerpt with context:
 
@@ -50,6 +48,7 @@ corpus/kant.txt:2190-2194
 --no-bm25              Disable BM25 sparse retrieval
 --no-dense             Disable dense retrieval
 --no-li                Disable late-interaction reranking
+--color auto|always|never  Color output (default: auto, on for TTY)
 --index-dir PATH       Override index directory location
 -v, --verbose          Verbose logging
 ```
@@ -62,13 +61,13 @@ query -> BM25 (fine + coarse chunks)  ─┐
 ```
 
 1. **Ingestion**: files are normalized (NFC, whitespace), chunked at two scales (fine ~512 tokens, coarse ~2048 tokens), and stored in SQLite with FTS5 and embedding BLOBs.
-2. **BM25**: FTS5 search on raw text and diacritic-folded text. Greek breathings/accents and Latin macrons are stripped in the folded column, so `φύσις` matches `φυσις`.
+2. **BM25**: FTS5 search with stop word removal for multi-word queries, on raw and diacritic-folded text. Greek breathings/accents and Latin macrons are stripped in the folded column, so `φύσις` matches `φυσις`.
 3. **Dense**: BGE-M3 cosine similarity over L2-normalized 1024-dim vectors.
 4. **RRF fusion**: Reciprocal Rank Fusion across up to 4 ranked lists (fine-BM25, coarse-BM25, fine-dense, coarse-dense).
 5. **LI reranking**: ColBERT-style MaxSim scoring with IDF-weighted query tokens, using the coarse chunk as context.
 6. **Post-processing**: overlapping hits are collapsed, then MMR diversifies the final list.
 
-Indexes live as sibling dotfiles: `./corpus/` produces `./.corpus.zeteo/index.sqlite`. Use `--index-dir` to override.
+Indexes live as sibling dotfiles: `./corpus/` produces `./.corpus.zeteo/index.sqlite.zst` (zstd-compressed, ~50% smaller). Use `--index-dir` to override.
 
 ### Incremental indexing
 

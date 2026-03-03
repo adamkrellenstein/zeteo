@@ -29,7 +29,8 @@ def _get_model() -> SentenceTransformer:
             os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
             logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
         _model = SentenceTransformer("BAAI/bge-m3")
-        log.info("BGE-M3 loaded (dim=%d).", _model.get_sentence_embedding_dimension())
+        _model.max_seq_length = 512
+        log.info("BGE-M3 loaded (dim=%d, max_seq=%d).", _model.get_sentence_embedding_dimension(), _model.max_seq_length)
     return _model
 
 

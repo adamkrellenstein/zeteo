@@ -12,6 +12,7 @@ dependencies = [
     "tqdm>=4.66",
     "sentence-transformers>=3.0",
     "torch>=2.1",
+    "zstandard>=0.22",
 ]
 
 [project.scripts]
