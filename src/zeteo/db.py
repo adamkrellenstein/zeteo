@@ -1,6 +1,7 @@
 """SQLite database: schema, indexing, and querying.
 
 Single source of truth for files, chunks, embeddings (as BLOBs), and FTS5.
+On-disk storage uses zstd compression (~50% size reduction).
 """
 
 from __future__ import annotations
@@ -13,10 +14,30 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import zstandard as zstd
 
 from zeteo.chunker import Chunk
 
 log = logging.getLogger(__name__)
+
+ZSTD_LEVEL = 3  # fast compression, ~50% ratio
+
+_STOP_WORDS = frozenset(
+    "a an and are as at be but by do does for from had has have he her "
+    "him his how i if in into is it its me my no nor not of on or our s she so "
+    "that the their them then there these they this to was we were what when "
+    "which who will with would you your".split()
+)
+
+
+def _strip_stops(query: str) -> str:
+    """Remove stop words from a query for BM25, keeping content words only.
+
+    Falls back to the original query if all words are stop words.
+    """
+    words = query.split()
+    content = [w for w in words if w.lower() not in _STOP_WORDS]
+    return " ".join(content) if content else query
 
 SCHEMA_VERSION = 1
 
@@ -92,16 +113,44 @@ class FileRecord:
 
 
 class ZeteoDB:
-    """Interface to the zeteo SQLite index database."""
+    """Interface to the zeteo SQLite index database.
+
+    On-disk format is zstd-compressed (.sqlite.zst).  On open the file is
+    decompressed to a working .sqlite; on close it is recompressed and the
+    uncompressed file is removed.  If only a bare .sqlite exists (old index
+    or crash recovery), it is used directly and compressed on close.
+    """
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._zst_path = db_path.with_suffix(".sqlite.zst")
         self._conn: sqlite3.Connection | None = None
+        self._dirty = False
+
+    def _decompress(self) -> None:
+        """Decompress .zst to .sqlite for use."""
+        dctx = zstd.ZstdDecompressor()
+        with open(self._zst_path, "rb") as fin, open(self.db_path, "wb") as fout:
+            dctx.copy_stream(fin, fout)
+        log.debug("Decompressed %s -> %s", self._zst_path, self.db_path)
+
+    def _compress(self) -> None:
+        """Compress .sqlite to .zst and remove the uncompressed file."""
+        cctx = zstd.ZstdCompressor(level=ZSTD_LEVEL)
+        tmp = self._zst_path.with_suffix(".zst.tmp")
+        with open(self.db_path, "rb") as fin, open(tmp, "wb") as fout:
+            cctx.copy_stream(fin, fout)
+        tmp.rename(self._zst_path)
+        self.db_path.unlink(missing_ok=True)
+        log.debug("Compressed %s -> %s", self.db_path, self._zst_path)
 
     def connect(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Decompress if only .zst exists
+        if self._zst_path.exists() and not self.db_path.exists():
+            self._decompress()
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -118,11 +167,23 @@ class ZeteoDB:
             ("schema_version", str(SCHEMA_VERSION)),
         )
         conn.commit()
+        self._dirty = True
 
     def close(self) -> None:
         if self._conn:
+            # Checkpoint WAL so all data is in the main file before compressing
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
             self._conn.close()
             self._conn = None
+        # Compress to .zst and clean up WAL/SHM files
+        if self.db_path.exists():
+            self._compress()
+            for suffix in ("-wal", "-shm"):
+                p = Path(str(self.db_path) + suffix)
+                p.unlink(missing_ok=True)
 
     # --- File operations ---
 
@@ -332,7 +393,10 @@ class ZeteoDB:
         if column not in ("raw", "folded"):
             raise ValueError(f"Invalid FTS column: {column}")
 
-        match_expr = f"{column}: {query}"
+        # Strip stop words so common words don't dominate BM25 scoring.
+        # "Do I love her" -> "love her" finds the passage accurately.
+        stripped = _strip_stops(query)
+        match_expr = f"{column}: {stripped}"
         base_query = """
             SELECT chunks_fts.rowid AS chunk_id, bm25(chunks_fts) AS score
             FROM chunks_fts

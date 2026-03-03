@@ -22,7 +22,7 @@ from pathlib import Path
 import click
 import numpy as np
 
-CORPUS_DIR = Path("/Users/adam/Documents/work/reading/reference-works")
+CORPUS_DIR = Path(__file__).parent / "corpus"
 TEST_FILES = [
     "kant.critique-of-pure-reason.txt",
     "schelling.system-of-transcendental-idealism.txt",

@@ -16,6 +16,23 @@ from pathlib import Path
 import click
 
 
+def _is_hit(r_start: int, r_end: int, exp_start: int, exp_end: int,
+            min_overlap: float = 0.3) -> bool:
+    """Check whether a result range meaningfully overlaps an expected range.
+
+    Requires the overlap to cover at least min_overlap of the expected range.
+    This prevents coarse chunks spanning hundreds of lines from counting as
+    hits on a small expected range with just 1-line overlap.
+    """
+    overlap_start = max(r_start, exp_start)
+    overlap_end = min(r_end, exp_end)
+    if overlap_start > overlap_end:
+        return False
+    overlap = overlap_end - overlap_start + 1
+    exp_size = exp_end - exp_start + 1
+    return overlap / exp_size >= min_overlap
+
+
 def recall_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: int) -> float:
     """Compute Recall@k: fraction of expected line ranges hit by top-k results."""
     if not expected_ranges:
@@ -25,10 +42,7 @@ def recall_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: 
     top_k = results[:k]
     for exp_start, exp_end in expected_ranges:
         for r in top_k:
-            r_start = r["start_line"]
-            r_end = r["end_line"]
-            # Check for overlap
-            if r_start <= exp_end and r_end >= exp_start:
+            if _is_hit(r["start_line"], r["end_line"], exp_start, exp_end):
                 hits += 1
                 break
     return hits / len(expected_ranges)
@@ -37,10 +51,8 @@ def recall_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: 
 def mrr(expected_ranges: list[tuple[int, int]], results: list[dict]) -> float:
     """Mean Reciprocal Rank: 1/rank of first relevant result."""
     for rank, r in enumerate(results, 1):
-        r_start = r["start_line"]
-        r_end = r["end_line"]
         for exp_start, exp_end in expected_ranges:
-            if r_start <= exp_end and r_end >= exp_start:
+            if _is_hit(r["start_line"], r["end_line"], exp_start, exp_end):
                 return 1.0 / rank
     return 0.0
 
@@ -53,17 +65,13 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
     top_k = results[:k]
     gains = []
     for r in top_k:
-        r_start = r["start_line"]
-        r_end = r["end_line"]
         relevant = any(
-            r_start <= exp_end and r_end >= exp_start
+            _is_hit(r["start_line"], r["end_line"], exp_start, exp_end)
             for exp_start, exp_end in expected_ranges
         )
         gains.append(1.0 if relevant else 0.0)
 
     actual_dcg = dcg(gains)
-    ideal_gains = sorted(gains, reverse=True)
-    # Ideal: all expected ranges found first
     n_relevant = len(expected_ranges)
     ideal_gains = [1.0] * min(n_relevant, k) + [0.0] * max(0, k - n_relevant)
     ideal_dcg = dcg(ideal_gains)
@@ -79,8 +87,11 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
 @click.option("--mode", default="bm25", type=click.Choice(["bm25", "hybrid", "full"]))
 @click.option("-k", "--top-k", default=10)
 @click.option("--candidates", default=100)
+@click.option("--min-recall", default=0.0, type=float, help="Exit with code 1 if avg Recall@k < this.")
+@click.option("--save", "save_path", default=None, type=click.Path(), help="Save per-query results to JSON.")
+@click.option("--compare", "compare_path", default=None, type=click.Path(exists=True), help="Compare against a previous results file.")
 @click.option("--verbose", is_flag=True)
-def main(corpus_path, gold, mode, top_k, candidates, verbose):
+def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, compare_path, verbose):
     """Run evaluation harness against the gold set."""
     from zeteo.db import ZeteoDB
     from zeteo.index import IndexManager
@@ -104,19 +115,42 @@ def main(corpus_path, gold, mode, top_k, candidates, verbose):
     for line in gold_path.read_text().strip().split("\n"):
         entries.append(json.loads(line))
 
-    click.echo(f"Evaluating {len(entries)} queries (mode={mode}, k={top_k})")
+    # Determine which files are in the index
+    indexed_files = {Path(f.path).name for f in mgr.db.list_files()}
+
+    # Filter gold entries to only those whose file is indexed
+    applicable = []
+    skipped_files = set()
+    for entry in entries:
+        entry_file = entry.get("file", "")
+        if entry_file and entry_file not in indexed_files:
+            skipped_files.add(entry_file)
+            continue
+        applicable.append(entry)
+
+    if skipped_files:
+        click.echo(f"Skipping {len(entries) - len(applicable)} entries (files not indexed: {', '.join(sorted(skipped_files))})")
+
+    click.echo(f"Evaluating {len(applicable)} queries (mode={mode}, k={top_k})")
     click.echo(f"Index: {mgr.index_dir}\n")
+
+    # Load previous results for comparison
+    prev_results = {}
+    if compare_path:
+        prev_results = json.loads(Path(compare_path).read_text())
 
     # Track metrics
     all_recall = []
     all_mrr = []
     all_ndcg = []
-    per_tag: dict[str, list[float]] = {}
+    per_tag: dict[str, dict[str, list[float]]] = {}
+    per_query_results = {}
 
-    for entry in entries:
+    for entry in applicable:
         query = entry["query"]
         expected = [tuple(r) for r in entry["expect_lines"]]
         tags = entry.get("tags", [])
+        entry_file = entry.get("file", "")
 
         # Run search based on mode
         ranked_lists = []
@@ -144,19 +178,25 @@ def main(corpus_path, gold, mode, top_k, candidates, verbose):
                 if verbose:
                     click.echo(f"  Dense unavailable: {e}", err=True)
 
+        def _to_dicts(result_list):
+            dicts = []
+            for r in result_list:
+                d = {"start_line": r.start_line, "end_line": r.end_line, "file": Path(r.file_path).name}
+                dicts.append(d)
+            # Filter to correct file if specified in gold entry
+            if entry_file:
+                dicts = [d for d in dicts if d["file"] == entry_file]
+            return dicts
+
         if not ranked_lists:
             results_dicts = []
         elif len(ranked_lists) > 1:
             fused = reciprocal_rank_fusion(*ranked_lists)
             fused = deduplicate_results(fused)
-            results_dicts = [
-                {"start_line": r.start_line, "end_line": r.end_line} for r in fused
-            ]
+            results_dicts = _to_dicts(fused)
         else:
             fused = deduplicate_results(ranked_lists[0])
-            results_dicts = [
-                {"start_line": r.start_line, "end_line": r.end_line} for r in fused
-            ]
+            results_dicts = _to_dicts(fused)
 
         # Full mode: LI reranking
         if mode == "full" and ranked_lists:
@@ -165,9 +205,7 @@ def main(corpus_path, gold, mode, top_k, candidates, verbose):
 
                 all_fused = reciprocal_rank_fusion(*ranked_lists) if len(ranked_lists) > 1 else ranked_lists[0]
                 reranked = rerank_late_interaction(all_fused[:candidates], query, mgr.db)
-                results_dicts = [
-                    {"start_line": r.start_line, "end_line": r.end_line} for r in reranked
-                ]
+                results_dicts = _to_dicts(reranked)
             except Exception as e:
                 if verbose:
                     click.echo(f"  LI unavailable: {e}", err=True)
@@ -181,26 +219,69 @@ def main(corpus_path, gold, mode, top_k, candidates, verbose):
         all_ndcg.append(ndcg_val)
 
         for tag in tags:
-            per_tag.setdefault(tag, []).append(r_at_k)
+            tag_metrics = per_tag.setdefault(tag, {"recall": [], "mrr": [], "ndcg": []})
+            tag_metrics["recall"].append(r_at_k)
+            tag_metrics["mrr"].append(mrr_val)
+            tag_metrics["ndcg"].append(ndcg_val)
+
+        entry_id = entry["id"]
+        per_query_results[entry_id] = {
+            "recall": r_at_k, "mrr": mrr_val, "ndcg": ndcg_val,
+        }
 
         if verbose:
             status = "HIT" if r_at_k > 0 else "MISS"
-            click.echo(f"  [{status}] {entry['id']}: R@{top_k}={r_at_k:.2f}  MRR={mrr_val:.2f}  nDCG={ndcg_val:.2f}")
+            delta = ""
+            if entry_id in prev_results:
+                prev_r = prev_results[entry_id].get("recall", 0)
+                diff = r_at_k - prev_r
+                if diff != 0:
+                    delta = f"  ({'+' if diff > 0 else ''}{diff:.2f})"
+            click.echo(f"  [{status}] {entry_id}: R@{top_k}={r_at_k:.2f}  MRR={mrr_val:.2f}  nDCG={ndcg_val:.2f}{delta}")
 
     # Summary
-    n = len(entries)
+    n = len(applicable)
+    avg_recall = sum(all_recall) / n if n else 0
+    avg_mrr = sum(all_mrr) / n if n else 0
+    avg_ndcg = sum(all_ndcg) / n if n else 0
+
     click.echo(f"\n{'='*50}")
     click.echo(f"Results ({n} queries, mode={mode}, k={top_k}):")
-    click.echo(f"  Recall@{top_k}: {sum(all_recall)/n:.3f}")
-    click.echo(f"  MRR:           {sum(all_mrr)/n:.3f}")
-    click.echo(f"  nDCG@{top_k}:  {sum(all_ndcg)/n:.3f}")
+    click.echo(f"  Recall@{top_k}: {avg_recall:.3f}")
+    click.echo(f"  MRR:           {avg_mrr:.3f}")
+    click.echo(f"  nDCG@{top_k}:  {avg_ndcg:.3f}")
 
     if per_tag:
-        click.echo(f"\nPer-tag Recall@{top_k}:")
-        for tag, vals in sorted(per_tag.items()):
-            click.echo(f"  {tag}: {sum(vals)/len(vals):.3f} ({len(vals)} queries)")
+        click.echo(f"\nPer-tag metrics:")
+        for tag, metrics in sorted(per_tag.items()):
+            n_tag = len(metrics["recall"])
+            r = sum(metrics["recall"]) / n_tag
+            m = sum(metrics["mrr"]) / n_tag
+            nd = sum(metrics["ndcg"]) / n_tag
+            click.echo(f"  {tag} ({n_tag}q): R@{top_k}={r:.3f}  MRR={m:.3f}  nDCG={nd:.3f}")
+
+    # Save results
+    if save_path:
+        Path(save_path).write_text(json.dumps(per_query_results, indent=2) + "\n")
+        click.echo(f"\nSaved per-query results to {save_path}")
+
+    # Compare with previous
+    if compare_path and prev_results:
+        click.echo(f"\nDelta vs {compare_path}:")
+        for qid in sorted(set(per_query_results) | set(prev_results)):
+            cur = per_query_results.get(qid, {})
+            prev = prev_results.get(qid, {})
+            cur_r = cur.get("recall", 0)
+            prev_r = prev.get("recall", 0)
+            diff = cur_r - prev_r
+            if diff != 0:
+                click.echo(f"  {qid}: {prev_r:.2f} -> {cur_r:.2f} ({'+' if diff > 0 else ''}{diff:.2f})")
 
     mgr.db.close()
+
+    if min_recall > 0 and avg_recall < min_recall:
+        click.echo(f"\nFAIL: avg Recall@{top_k} ({avg_recall:.3f}) < threshold ({min_recall:.3f})", err=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

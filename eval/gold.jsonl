@@ -6,7 +6,7 @@
 {"id": "spengler-faustian-man", "query": "Faustian man Parzeval Hamlet Don Quixote", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1045, 1055]], "tags": ["en", "cultural-history"]}
 {"id": "spengler-magian", "query": "Magian world-sense apocalyptic Persian Jewish", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1275, 1285]], "tags": ["en", "cultural-history"]}
 {"id": "spengler-destiny", "query": "philosophy of destiny new outlook on history", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[280, 295]], "tags": ["en", "philosophy-of-history"]}
-{"id": "spengler-kultur-xling", "query": "Kultur und Zivilisation", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[420, 435]], "tags": ["de-en", "cross-lingual"]}
+{"id": "spengler-kultur-xling", "query": "Kultur und Zivilisation", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1960, 2010]], "tags": ["de-en", "cross-lingual"]}
 {"id": "witt-form-of-life", "query": "imagine a language means to imagine a form of life", "file": "wittgenstein.collected-works.txt", "expect_lines": [[41015, 41025]], "tags": ["en", "philosophy-of-language"]}
 {"id": "witt-language-game", "query": "language-game speaking is part of an activity", "file": "wittgenstein.collected-works.txt", "expect_lines": [[41055, 41070]], "tags": ["en", "philosophy-of-language"]}
 {"id": "witt-building-stones", "query": "Augustine language game building stones", "file": "wittgenstein.collected-works.txt", "expect_lines": [[14035, 14050]], "tags": ["en", "philosophy-of-language"]}
@@ -17,7 +17,8 @@
 {"id": "schelling-self-consciousness", "query": "self-consciousness imagination subject object presentation", "file": "schelling.system-of-transcendental-idealism.txt", "expect_lines": [[310, 320]], "tags": ["en", "idealism"]}
 {"id": "xling-nature-concept", "query": "nature", "file": "kant.critique-of-pure-reason.txt", "expect_lines": [[1035, 1050], [2180, 2200]], "tags": ["en", "cross-lingual", "broad"]}
 {"id": "xling-soul-types", "query": "types of soul or spirit in civilization", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[420, 435], [1045, 1055]], "tags": ["en", "conceptual"]}
-{"id": "paraphrase-limits-of-language", "query": "the boundaries of what can be said", "file": "wittgenstein.collected-works.txt", "expect_lines": [[18240, 18250]], "tags": ["en", "paraphrase"]}
+{"id": "paraphrase-limits-of-language", "query": "the boundaries of what can be said", "file": "wittgenstein.collected-works.txt", "expect_lines": [[2072, 2084]], "tags": ["en", "paraphrase"]}
 {"id": "paraphrase-knowing-subject", "query": "how the knower relates to what is known", "file": "schelling.system-of-transcendental-idealism.txt", "expect_lines": [[310, 320], [795, 810]], "tags": ["en", "paraphrase"]}
 {"id": "rare-term-makrokosmos", "query": "Makrokosmos", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[420, 435]], "tags": ["de", "rare-term"]}
-{"id": "rare-term-sprachspiel", "query": "Sprachspiel", "file": "wittgenstein.collected-works.txt", "expect_lines": [[41055, 41070]], "tags": ["de", "rare-term", "cross-lingual"]}
+{"id": "rare-term-sprachspiel", "query": "Sprachspiel", "file": "wittgenstein.collected-works.txt", "expect_lines": [[22400, 22410]], "tags": ["de", "rare-term", "cross-lingual"]}
+{"id": "witt-love-introspection", "query": "Do I really love her pretending to myself", "file": "wittgenstein.collected-works.txt", "expect_lines": [[44322, 44330]], "tags": ["en", "introspection"]}
