@@ -113,8 +113,6 @@ _FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     raw,
     folded,
-    content='chunks',
-    content_rowid='chunk_id',
     tokenize='unicode61'
 );
 
@@ -123,7 +121,7 @@ CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-    INSERT INTO chunks_fts(chunks_fts, rowid, raw, folded) VALUES ('delete', old.chunk_id, old.text, '');
+    DELETE FROM chunks_fts WHERE rowid = old.chunk_id;
 END;
 """
 
@@ -402,19 +400,7 @@ class ZeteoDB:
     def update_fts_folded(self, chunk_id: int, folded_text: str) -> None:
         """Update the folded text column in the FTS table."""
         conn = self.connect()
-        # Delete old entry and re-insert with folded text
-        raw_row = conn.execute(
-            "SELECT text FROM chunks WHERE chunk_id=?", (chunk_id,)
-        ).fetchone()
-        if raw_row:
-            conn.execute(
-                "INSERT INTO chunks_fts(chunks_fts, rowid, raw, folded) VALUES ('delete', ?, ?, ?)",
-                (chunk_id, raw_row["text"], ""),
-            )
-            conn.execute(
-                "INSERT INTO chunks_fts(rowid, raw, folded) VALUES (?, ?, ?)",
-                (chunk_id, raw_row["text"], folded_text),
-            )
+        conn.execute("UPDATE chunks_fts SET folded=? WHERE rowid=?", (folded_text, chunk_id))
         conn.commit()
 
     def search_bm25(

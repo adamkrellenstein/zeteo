@@ -26,6 +26,7 @@ def validate(corpus_dir: Path, gold_path: Path) -> int:
         query = entry["query"]
         filename = entry.get("file", "")
         expect_lines = entry["expect_lines"]
+        anchors = entry.get("anchors") or []
 
         if not filename:
             print(f"  SKIP {entry_id}: no file specified")
@@ -41,9 +42,12 @@ def validate(corpus_dir: Path, gold_path: Path) -> int:
         # line separator, which shifts line numbers vs grep/sed.
         lines = filepath.read_text(encoding="utf-8").split("\n")
 
-        # Get content words from query (stop words removed)
-        stripped = _strip_stops(query)
-        terms = stripped.lower().split()
+        if anchors:
+            terms = [a.lower() for a in anchors if a.strip()]
+        else:
+            # Get content words from query (stop words removed)
+            stripped = _strip_stops(query)
+            terms = stripped.lower().split()
 
         for exp_start, exp_end in expect_lines:
             if exp_start < 1 or exp_end > len(lines):
@@ -54,11 +58,12 @@ def validate(corpus_dir: Path, gold_path: Path) -> int:
             # Extract the expected text
             region = " ".join(lines[exp_start - 1 : exp_end]).lower()
 
-            # Check if at least one content term appears
+            # Check if at least one term/anchor appears
             found = [t for t in terms if t in region]
             if not found:
                 print(f"  FAIL {entry_id}: no query terms found in [{exp_start}, {exp_end}]")
-                print(f"         query terms: {terms}")
+                label = "anchors" if anchors else "query terms"
+                print(f"         {label}: {terms}")
                 preview = region[:200]
                 print(f"         region preview: {preview}...")
                 errors += 1

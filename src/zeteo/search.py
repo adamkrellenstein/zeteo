@@ -147,12 +147,25 @@ def reciprocal_rank_fusion(
     fused: dict[int, SearchResult] = {}
     rrf_scores: dict[int, float] = {}
 
+    def _merge_scores(dst: SearchResult, src: SearchResult) -> None:
+        if src.bm25_score:
+            if not dst.bm25_score or src.bm25_score < dst.bm25_score:
+                dst.bm25_score = src.bm25_score
+        if src.dense_score:
+            if not dst.dense_score or src.dense_score > dst.dense_score:
+                dst.dense_score = src.dense_score
+        if src.li_score:
+            if not dst.li_score or src.li_score > dst.li_score:
+                dst.li_score = src.li_score
+
     for ranked_list in ranked_lists:
         for rank, result in enumerate(ranked_list):
             rrf_score = 1.0 / (k + rank + 1)  # rank is 0-indexed
             if result.chunk_id not in fused:
                 fused[result.chunk_id] = result
                 rrf_scores[result.chunk_id] = 0.0
+            else:
+                _merge_scores(fused[result.chunk_id], result)
             rrf_scores[result.chunk_id] += rrf_score
 
     # Update scores and sort
@@ -242,6 +255,25 @@ def populate_fts_folded(db: ZeteoDB) -> int:
     """Populate the folded column in FTS for all chunks."""
     conn = db.connect()
     rows = conn.execute("SELECT chunk_id, text FROM chunks").fetchall()
+    count = 0
+    for row in rows:
+        folded = fold_diacritics(row["text"])
+        db.update_fts_folded(row["chunk_id"], folded)
+        count += 1
+    return count
+
+
+def populate_fts_folded_missing(db: ZeteoDB) -> int:
+    """Populate the folded column in FTS only for chunks that still have folded=''."""
+    conn = db.connect()
+    rows = conn.execute(
+        """
+        SELECT chunks.chunk_id, chunks.text
+        FROM chunks
+        JOIN chunks_fts ON chunks_fts.rowid = chunks.chunk_id
+        WHERE chunks_fts.folded = ''
+        """
+    ).fetchall()
     count = 0
     for row in rows:
         folded = fold_diacritics(row["text"])

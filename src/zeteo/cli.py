@@ -80,6 +80,25 @@ def _has_legacy_uncompressed_db(mgr: "IndexManager") -> bool:
     return db_path.exists() and not zst_path.exists()
 
 
+def _has_legacy_fts_schema(mgr: "IndexManager") -> bool:
+    """Detect older FTS schemas that used an external content table."""
+    try:
+        conn = mgr.db.connect()
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return False
+        sql = str(row["sql"])
+        return (
+            "content='chunks'" in sql
+            or 'content="chunks"' in sql
+            or "content=chunks" in sql
+        )
+    except Exception:
+        return False
+
+
 def _candidate_budget(query: str, base: int) -> int:
     """Expand candidate pool for short queries to protect recall."""
     terms = re.findall(r"\w+", query, flags=re.UNICODE)
@@ -224,32 +243,8 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
         reciprocal_rank_fusion,
         deduplicate_results,
         mmr_diversify,
+        populate_fts_folded_missing,
     )
-
-    target = Path(path).resolve()
-    idx_dir = Path(index_dir) if index_dir else None
-    mgr = IndexManager(target, index_dir=idx_dir)
-
-    if not mgr.index_dir.exists():
-        click.echo("No index found. Building index...", err=True)
-        _do_index(mgr)
-    elif _has_legacy_uncompressed_db(mgr):
-        click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
-        _do_index(mgr)
-    elif not _has_micro_scale(mgr):
-        click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
-        _do_index(mgr)
-    elif mgr.is_stale():
-        click.echo("Index is stale. Updating...", err=True)
-        mgr.ingest_incremental(
-            progress_callback=lambda i, t, n: click.echo(f"  [{i+1}/{t}] {n}", err=True)
-        )
 
     strategy_list = [s.strip() for s in strategies.split(",") if s.strip()]
     mode_no_bm25, mode_no_dense, mode_no_li, mode_candidates = _mode_defaults(mode)
@@ -259,6 +254,50 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
     base_candidates = candidates if candidates is not None else mode_candidates
     candidate_limit = _candidate_budget(query, base_candidates)
     retrieval_scales = ("micro",)
+
+    target = Path(path).resolve()
+    idx_dir = Path(index_dir) if index_dir else None
+    mgr = IndexManager(target, index_dir=idx_dir)
+
+    if not mgr.index_dir.exists():
+        click.echo("No index found. Building index...", err=True)
+        _do_index(mgr, embeddings=not no_dense)
+    elif _has_legacy_uncompressed_db(mgr):
+        click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
+        _do_index(mgr, embeddings=not no_dense)
+    elif _has_legacy_fts_schema(mgr):
+        click.echo("Index format is outdated (legacy FTS schema). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
+        _do_index(mgr, embeddings=not no_dense)
+    elif not _has_micro_scale(mgr):
+        click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
+        _do_index(mgr, embeddings=not no_dense)
+    elif mgr.is_stale():
+        click.echo("Index is stale. Updating...", err=True)
+        mgr.ingest_incremental(
+            progress_callback=lambda i, t, n: click.echo(f"  [{i+1}/{t}] {n}", err=True)
+        )
+        # New chunks start with folded='' and embedding=NULL. Backfill both.
+        folded = populate_fts_folded_missing(mgr.db)
+        if folded:
+            click.echo(f"  Folded: +{folded} chunks", err=True)
+        if not no_dense:
+            try:
+                from zeteo.embed import embed_missing_chunks
+
+                embedded = embed_missing_chunks(mgr.db, scales=retrieval_scales)
+                if embedded:
+                    click.echo(f"  Embedded: +{embedded} chunks", err=True)
+            except (ImportError, Exception) as e:
+                log.debug("Embedding backfill unavailable: %s", e)
 
     ranked_lists = []
 
@@ -272,20 +311,32 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
                 ranked_lists.append(bm25_results)
 
     # Dense retrieval across selected scales
+    dense_error: Exception | None = None
     if not no_dense:
         try:
-            from zeteo.embed import get_query_embedding
+            from zeteo.embed import embed_missing_chunks, get_query_embedding
 
             q_emb = get_query_embedding(query)
             for scale in retrieval_scales:
                 dense_results = search_dense(mgr.db, q_emb, limit=candidate_limit, scale=scale)
+                if not dense_results:
+                    embedded = embed_missing_chunks(mgr.db, scales=(scale,))
+                    if embedded:
+                        dense_results = search_dense(mgr.db, q_emb, limit=candidate_limit, scale=scale)
                 if dense_results:
                     ranked_lists.append(dense_results)
         except (ImportError, Exception) as e:
+            dense_error = e
             log.debug("Dense retrieval unavailable: %s", e)
 
     if not ranked_lists:
-        click.echo("No results found.", err=True)
+        if dense_error is not None:
+            click.echo(
+                "No results found (dense retrieval failed; run with -v for details).",
+                err=True,
+            )
+        else:
+            click.echo("No results found.", err=True)
         mgr.db.close()
         return
 
@@ -340,6 +391,11 @@ def index(path, index_dir, verbose):
             mgr.db.close()
             shutil.rmtree(mgr.index_dir, ignore_errors=True)
             mgr = IndexManager(target, index_dir=idx_dir)
+        elif _has_legacy_fts_schema(mgr):
+            click.echo("Index format is outdated (legacy FTS schema). Rebuilding...", err=True)
+            mgr.db.close()
+            shutil.rmtree(mgr.index_dir, ignore_errors=True)
+            mgr = IndexManager(target, index_dir=idx_dir)
         elif not _has_micro_scale(mgr):
             click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
             mgr.db.close()
@@ -349,7 +405,7 @@ def index(path, index_dir, verbose):
     mgr.db.close()
 
 
-def _do_index(mgr: IndexManager) -> None:
+def _do_index(mgr: IndexManager, embeddings: bool = True) -> None:
     """Run the full indexing pipeline with progress output."""
     from tqdm import tqdm
 
@@ -380,15 +436,18 @@ def _do_index(mgr: IndexManager) -> None:
     count = populate_fts_folded(mgr.db)
     click.echo(f"  Folded: {count} chunks")
 
-    # Generate embeddings if available
-    try:
-        from zeteo.embed import embed_all_chunks
+    # Generate embeddings (micro scale) if available/enabled.
+    if embeddings:
+        try:
+            from zeteo.embed import embed_missing_chunks
 
-        click.echo("  Generating embeddings...")
-        embedded = embed_all_chunks(mgr.db)
-        click.echo(f"  Embedded: {embedded} chunks")
-    except (ImportError, Exception) as e:
-        click.echo(f"  Embeddings skipped: {e}", err=True)
+            click.echo("  Generating embeddings (micro)...")
+            embedded = embed_missing_chunks(mgr.db, scales=("micro",))
+            click.echo(f"  Embedded: {embedded} chunks")
+        except (ImportError, Exception) as e:
+            click.echo(f"  Embeddings skipped: {e}", err=True)
+    else:
+        click.echo("  Embeddings skipped (disabled).")
 
     click.echo("Done.")
 
@@ -412,6 +471,11 @@ def status(path, index_dir):
         click.echo(f"Index: {mgr.index_dir}")
         click.echo(f"Target: {mgr.target}")
         click.echo("Format: outdated (legacy uncompressed DB; run rebuild)")
+        return
+    if _has_legacy_fts_schema(mgr):
+        click.echo(f"Index: {mgr.index_dir}")
+        click.echo(f"Target: {mgr.target}")
+        click.echo("Format: outdated (legacy FTS schema; run rebuild)")
         return
 
     stats = mgr.db.stats()

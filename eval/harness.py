@@ -112,6 +112,16 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
     if db_path.exists() and not zst_path.exists():
         click.echo("Index format is outdated (legacy uncompressed DB). Run `zeteo rebuild` first.", err=True)
         sys.exit(1)
+    try:
+        conn = mgr.db.connect()
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
+        ).fetchone()
+        if row and row["sql"] and ("content='chunks'" in row["sql"] or 'content="chunks"' in row["sql"]):
+            click.echo("Index format is outdated (legacy FTS schema). Run `zeteo rebuild` first.", err=True)
+            sys.exit(1)
+    except Exception:
+        pass
     if "micro" not in set(mgr.db.list_scales()):
         click.echo("Index format is outdated (missing micro chunks). Run `zeteo rebuild` first.", err=True)
         sys.exit(1)

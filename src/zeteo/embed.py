@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Sequence
+import sys
 
 import numpy as np
 import torch
@@ -59,21 +61,66 @@ def embed_all_chunks(db: ZeteoDB, batch_size: int = 32) -> int:
     Returns number of chunks embedded.
     """
     conn = db.connect()
-    rows = conn.execute(
-        "SELECT chunk_id, text FROM chunks WHERE embedding IS NULL ORDER BY chunk_id"
-    ).fetchall()
+    return embed_missing_chunks(db, batch_size=batch_size)
 
-    if not rows:
+
+def embed_missing_chunks(
+    db: ZeteoDB,
+    batch_size: int = 32,
+    scales: Sequence[str] | None = None,
+) -> int:
+    """Generate and store embeddings for chunks missing embeddings.
+
+    Scales:
+      - None: embed all chunk scales.
+      - Otherwise: embed only chunks whose scale is in the provided list.
+
+    Returns number of chunks embedded.
+    """
+    conn = db.connect()
+
+    where = "embedding IS NULL"
+    params: list[object] = []
+    if scales:
+        placeholders = ",".join("?" for _ in scales)
+        where += f" AND scale IN ({placeholders})"
+        params.extend(scales)
+
+    missing = conn.execute(f"SELECT COUNT(*) FROM chunks WHERE {where}", params).fetchone()[0]
+    if not missing:
         return 0
 
-    chunk_ids = [r["chunk_id"] for r in rows]
-    texts = [r["text"] for r in rows]
+    cursor = conn.execute(
+        f"SELECT chunk_id, text FROM chunks WHERE {where} ORDER BY chunk_id",
+        params,
+    )
 
-    log.info("Embedding %d chunks...", len(texts))
-    embeddings = embed_texts(texts, batch_size=batch_size)
-    db.store_embeddings_batch(chunk_ids, embeddings)
+    log.info("Embedding %d chunks%s...", missing, f" (scales={','.join(scales)})" if scales else "")
 
-    return len(chunk_ids)
+    try:
+        from tqdm import tqdm
+
+        pbar = tqdm(total=missing, desc="Batches", unit="chunk", disable=not sys.stderr.isatty())
+    except Exception:
+        pbar = None
+
+    total = 0
+    while True:
+        rows = cursor.fetchmany(batch_size)
+        if not rows:
+            break
+        chunk_ids = [r["chunk_id"] for r in rows]
+        texts = [r["text"] for r in rows]
+        embeddings = embed_texts(texts, batch_size=batch_size)
+        db.store_embeddings_batch(chunk_ids, embeddings)
+        total += len(chunk_ids)
+        if pbar:
+            pbar.update(len(chunk_ids))
+
+    if pbar:
+        pbar.close()
+
+    return total
 
 
 def get_colbert_vecs(texts: list[str]) -> list[np.ndarray]:
