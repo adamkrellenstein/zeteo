@@ -1,6 +1,6 @@
 # zeteo
 
-Offline, cross-lingual search for text files. Not a RAG tool — outputs ranked citations and excerpts for humans to read.
+Offline, cross-lingual semantic search for text files
 
 Search pipeline with practical presets:
 - `fast`: BM25 only
