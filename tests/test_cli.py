@@ -5,7 +5,10 @@ import tempfile
 from pathlib import Path
 
 from zeteo.cli import (
+    _has_micro_scale,
     _build_highlight_re,
+    _candidate_budget,
+    _mode_defaults,
     _c,
     _format_result,
     _get_context_lines,
@@ -80,6 +83,49 @@ class TestHighlightRegex:
         assert pat.search("what?")
         assert not pat.search("what!")  # ? should be literal, not regex
 
+    def test_single_letter_word_boundary(self):
+        pat = _build_highlight_re("I")
+        assert pat is not None
+        assert pat.search("Do I love her")
+        assert not pat.search("introspection")
+
+
+class TestRetrievalDefaults:
+    def test_micro_scale_preferred(self):
+        class _DB:
+            @staticmethod
+            def list_scales():
+                return ["coarse", "fine", "micro"]
+
+        class _Mgr:
+            db = _DB()
+
+        assert _has_micro_scale(_Mgr()) is True
+
+    def test_old_index_without_micro(self):
+        class _DB:
+            @staticmethod
+            def list_scales():
+                return ["coarse", "fine"]
+
+        class _Mgr:
+            db = _DB()
+
+        assert _has_micro_scale(_Mgr()) is False
+
+    def test_short_query_expands_candidate_budget(self):
+        assert _candidate_budget("Do I love her", 100) == 300
+        assert _candidate_budget("long descriptive query with many terms here", 250) == 250
+
+    def test_mode_defaults_fast(self):
+        assert _mode_defaults("fast") == (False, True, True, 100)
+
+    def test_mode_defaults_balanced(self):
+        assert _mode_defaults("balanced") == (False, False, True, 200)
+
+    def test_mode_defaults_deep(self):
+        assert _mode_defaults("deep") == (False, False, False, 300)
+
 
 class TestHighlightLine:
     def test_highlights_match(self):
@@ -138,6 +184,13 @@ class TestGetContextLines:
         result = _get_context_lines(path, 100, 300, context=5)
         assert len(result) == 5 + 11 + 1  # 5 context + 11 excerpt + ellipsis
         assert "..." in result[-1]
+
+    def test_form_feed_does_not_shift_line_numbers(self):
+        path = _make_test_file(["first", "second\fpagebreak", "third"])
+        # start_line=2 should still refer to the second '\n'-delimited line.
+        result = _get_context_lines(path, 2, 2, context=0)
+        assert len(result) == 1
+        assert "second" in result[0]
 
     def test_file_not_found(self):
         result = _get_context_lines("/nonexistent/file.txt", 1, 5, context=2)

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from zeteo import __version__
-from zeteo.chunker import ChunkingConfig, chunk_file
+from zeteo.chunker import ChunkingConfig, chunk_file_multiscale
 from zeteo.db import ZeteoDB
 from zeteo.discovery import discover_files
 from zeteo.encoding import decode_file
@@ -55,6 +55,8 @@ class IndexManager:
             "tool_version": __version__,
             "target": str(self.target),
             "chunking": {
+                "micro_target": self.config.micro_target,
+                "micro_overlap": self.config.micro_overlap,
                 "fine_target": self.config.fine_target,
                 "fine_overlap": self.config.fine_overlap,
                 "coarse_target": self.config.coarse_target,
@@ -74,6 +76,7 @@ class IndexManager:
 
         files = discover_files(self.target)
         total_files = len(files)
+        total_micro = 0
         total_fine = 0
         total_coarse = 0
         errors = []
@@ -84,6 +87,7 @@ class IndexManager:
             try:
                 self._ingest_file(fpath)
                 stats = self.db.stats()
+                total_micro = stats["micro_chunks"]
                 total_fine = stats["fine_chunks"]
                 total_coarse = stats["coarse_chunks"]
             except Exception as e:
@@ -92,6 +96,7 @@ class IndexManager:
 
         return {
             "files": total_files,
+            "micro_chunks": total_micro,
             "fine_chunks": total_fine,
             "coarse_chunks": total_coarse,
             "errors": errors,
@@ -132,10 +137,10 @@ class IndexManager:
         self.db.delete_chunks_for_file(file_id)
 
         # Chunk
-        fine_chunks, coarse_chunks = chunk_file(normalized, self.config)
+        micro_chunks, fine_chunks, coarse_chunks = chunk_file_multiscale(normalized, self.config)
 
         # Store chunks
-        all_chunks = fine_chunks + coarse_chunks
+        all_chunks = micro_chunks + fine_chunks + coarse_chunks
         for chunk in all_chunks:
             chunk.file_id = file_id
         self.db.insert_chunks(all_chunks, file_id)

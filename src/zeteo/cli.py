@@ -5,6 +5,7 @@ from __future__ import annotations
 import json as json_mod
 import logging
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -34,16 +35,26 @@ def _build_highlight_re(query: str) -> re.Pattern | None:
     """Build a regex matching query terms (plus folded variants) for highlighting."""
     from zeteo.expansion import fold_diacritics
 
-    words = query.split()
+    words = []
+    for w in query.split():
+        core = re.sub(r"^\W+|\W+$", "", w, flags=re.UNICODE)
+        if core:
+            words.append(w)
     if not words:
         return None
     terms: set[str] = set()
     for w in words:
-        terms.add(re.escape(w))
+        candidates = {w}
         folded = fold_diacritics(w)
         if folded != w:
-            terms.add(re.escape(folded))
-    # longest first so "transcendental aesthetic" beats "transcendental"
+            candidates.add(folded)
+        for term in candidates:
+            esc = re.escape(term)
+            if re.fullmatch(r"\w+", term, flags=re.UNICODE):
+                terms.add(rf"\b{esc}\b")
+            else:
+                terms.add(esc)
+    # Longest-first so longer tokens win when overlaps exist.
     pattern = "|".join(sorted(terms, key=len, reverse=True))
     return re.compile(f"({pattern})", re.IGNORECASE)
 
@@ -59,13 +70,39 @@ def _setup_logging(verbose: bool = False) -> None:
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
 
 
+def _has_micro_scale(mgr: "IndexManager") -> bool:
+    return "micro" in set(mgr.db.list_scales())
+
+
+def _candidate_budget(query: str, base: int) -> int:
+    """Expand candidate pool for short queries to protect recall."""
+    terms = re.findall(r"\w+", query, flags=re.UNICODE)
+    if len(terms) <= 4:
+        return max(base, 300)
+    return base
+
+
+def _mode_defaults(mode: str) -> tuple[bool, bool, bool, int]:
+    """Return default (no_bm25, no_dense, no_li, candidates) for a mode."""
+    if mode == "fast":
+        return False, True, True, 100
+    if mode == "deep":
+        return False, False, False, 300
+    # balanced
+    return False, False, True, 200
+
+
 def _get_context_lines(
     file_path: str, start_line: int, end_line: int, context: int,
     pat: re.Pattern | None = None, color: bool = False,
 ) -> list[str]:
     """Read original file lines with context around a hit."""
     try:
-        lines = Path(file_path).read_text().splitlines()
+        from zeteo.encoding import decode_file
+
+        text, _ = decode_file(Path(file_path))
+        # Keep line semantics consistent with indexing, which is based on '\n'.
+        lines = text.split("\n")
     except OSError:
         return []
     chunk_size = end_line - start_line + 1
@@ -162,7 +199,8 @@ def main():
 @click.option("-k", "--top-k", default=10, help="Number of results to return.")
 @click.option("--context-lines", default=2, help="Lines of context around each hit.")
 @click.option("--json", "json_output", is_flag=True, help="Machine-readable JSON output.")
-@click.option("--candidates", default=100, help="Candidates for LI reranking.")
+@click.option("--mode", type=click.Choice(["fast", "balanced", "deep"]), default="balanced", help="Search preset.")
+@click.option("--candidates", default=None, type=int, help="Candidates per retrieval list.")
 @click.option("--expand", "strategies", default="folded", help="Comma-separated expansion strategies.")
 @click.option("--no-bm25", is_flag=True, help="Disable BM25.")
 @click.option("--no-dense", is_flag=True, help="Disable dense retrieval.")
@@ -170,7 +208,7 @@ def main():
 @click.option("--color", type=click.Choice(["auto", "always", "never"]), default="auto", help="Color output.")
 @click.option("--index-dir", type=click.Path(), default=None, help="Override index directory location.")
 @click.option("-v", "--verbose", is_flag=True, help="Verbose logging.")
-def search(query, path, top_k, context_lines, json_output, candidates, strategies, no_bm25, no_dense, no_li, color, index_dir, verbose):
+def search(query, path, top_k, context_lines, json_output, mode, candidates, strategies, no_bm25, no_dense, no_li, color, index_dir, verbose):
     """Search indexed files for a query."""
     _setup_logging(verbose)
     from zeteo.index import IndexManager
@@ -189,6 +227,12 @@ def search(query, path, top_k, context_lines, json_output, candidates, strategie
     if not mgr.index_dir.exists():
         click.echo("No index found. Building index...", err=True)
         _do_index(mgr)
+    elif not _has_micro_scale(mgr):
+        click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
+        _do_index(mgr)
     elif mgr.is_stale():
         click.echo("Index is stale. Updating...", err=True)
         mgr.ingest_incremental(
@@ -196,26 +240,33 @@ def search(query, path, top_k, context_lines, json_output, candidates, strategie
         )
 
     strategy_list = [s.strip() for s in strategies.split(",") if s.strip()]
+    mode_no_bm25, mode_no_dense, mode_no_li, mode_candidates = _mode_defaults(mode)
+    no_bm25 = no_bm25 or mode_no_bm25
+    no_dense = no_dense or mode_no_dense
+    no_li = no_li or mode_no_li
+    base_candidates = candidates if candidates is not None else mode_candidates
+    candidate_limit = _candidate_budget(query, base_candidates)
+    retrieval_scales = ("micro",)
 
     ranked_lists = []
 
-    # BM25 across both scales
+    # BM25 across selected scales
     if not no_bm25:
-        for scale in ("fine", "coarse"):
+        for scale in retrieval_scales:
             bm25_results = search_bm25(
-                mgr.db, query, strategies=strategy_list, limit=candidates, scale=scale,
+                mgr.db, query, strategies=strategy_list, limit=candidate_limit, scale=scale,
             )
             if bm25_results:
                 ranked_lists.append(bm25_results)
 
-    # Dense retrieval across both scales
+    # Dense retrieval across selected scales
     if not no_dense:
         try:
             from zeteo.embed import get_query_embedding
 
             q_emb = get_query_embedding(query)
-            for scale in ("fine", "coarse"):
-                dense_results = search_dense(mgr.db, q_emb, limit=candidates, scale=scale)
+            for scale in retrieval_scales:
+                dense_results = search_dense(mgr.db, q_emb, limit=candidate_limit, scale=scale)
                 if dense_results:
                     ranked_lists.append(dense_results)
         except (ImportError, Exception) as e:
@@ -237,7 +288,7 @@ def search(query, path, top_k, context_lines, json_output, candidates, strategie
         try:
             from zeteo.rerank import rerank_late_interaction
 
-            fused = rerank_late_interaction(fused[:candidates], query, mgr.db)
+            fused = rerank_late_interaction(fused[:candidate_limit], query, mgr.db)
         except (ImportError, Exception) as e:
             log.debug("LI reranking unavailable: %s", e)
 
@@ -271,6 +322,11 @@ def index(path, index_dir, verbose):
     target = Path(path).resolve()
     idx_dir = Path(index_dir) if index_dir else None
     mgr = IndexManager(target, index_dir=idx_dir)
+    if mgr.index_dir.exists() and not _has_micro_scale(mgr):
+        click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
     _do_index(mgr)
     mgr.db.close()
 
@@ -290,6 +346,7 @@ def _do_index(mgr: IndexManager) -> None:
         result = mgr.ingest(progress_callback=progress)
 
     click.echo(f"  Files: {result['files']}")
+    click.echo(f"  Micro chunks: {result['micro_chunks']}")
     click.echo(f"  Fine chunks: {result['fine_chunks']}")
     click.echo(f"  Coarse chunks: {result['coarse_chunks']}")
 
@@ -335,13 +392,18 @@ def status(path, index_dir):
 
     stats = mgr.db.stats()
     stale = mgr.is_stale()
+    has_micro = _has_micro_scale(mgr)
 
     click.echo(f"Index: {mgr.index_dir}")
     click.echo(f"Target: {mgr.target}")
     click.echo(f"Files: {stats['files']}")
-    click.echo(f"Chunks: {stats['chunks']} (fine={stats['fine_chunks']}, coarse={stats['coarse_chunks']})")
+    click.echo(
+        f"Chunks: {stats['chunks']} "
+        f"(micro={stats['micro_chunks']}, fine={stats['fine_chunks']}, coarse={stats['coarse_chunks']})"
+    )
     click.echo(f"Embedded: {stats['embedded_chunks']}")
     click.echo(f"Stale: {'yes' if stale else 'no'}")
+    click.echo(f"Format: {'micro' if has_micro else 'outdated (run rebuild)'}")
     mgr.db.close()
 
 

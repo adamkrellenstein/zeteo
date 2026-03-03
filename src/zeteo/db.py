@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -29,15 +30,41 @@ _STOP_WORDS = frozenset(
     "which who will with would you your".split()
 )
 
+_SOFT_STOP_WORDS = frozenset(
+    # Personal/possessive pronouns + negation often add specificity for short queries.
+    "me you him her them us my your his their our no nor not".split()
+)
+
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
 
 def _strip_stops(query: str) -> str:
     """Remove stop words from a query for BM25, keeping content words only.
 
     Falls back to the original query if all words are stop words.
     """
-    words = query.split()
+    words = _WORD_RE.findall(query)
+    if not words:
+        return query
+
     content = [w for w in words if w.lower() not in _STOP_WORDS]
-    return " ".join(content) if content else query
+    if not content:
+        return " ".join(words)
+
+    # If stripping collapses the query to a single term, try to retain one
+    # "soft" stop-word neighbor (e.g. "love her", "not good") for specificity.
+    if len(content) == 1 and len(words) > 1:
+        head = content[0]
+        idx = next((i for i, w in enumerate(words) if w.lower() == head.lower()), -1)
+        if idx >= 0:
+            for j in range(idx + 1, len(words)):
+                if words[j].lower() in _SOFT_STOP_WORDS:
+                    return " ".join([head, words[j]])
+            for j in range(idx - 1, -1, -1):
+                if words[j].lower() in _SOFT_STOP_WORDS:
+                    return " ".join([words[j], head])
+
+    return " ".join(content)
 
 SCHEMA_VERSION = 1
 
@@ -65,7 +92,7 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE TABLE IF NOT EXISTS chunks (
     chunk_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id         INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
-    scale           TEXT NOT NULL CHECK (scale IN ('fine', 'coarse')),
+    scale           TEXT NOT NULL CHECK (scale IN ('micro', 'fine', 'coarse')),
     coarse_group_id INTEGER,
     start_line      INTEGER NOT NULL,
     end_line        INTEGER NOT NULL,
@@ -321,6 +348,12 @@ class ZeteoDB:
         row = conn.execute("SELECT * FROM chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
         return dict(row) if row else None
 
+    def list_scales(self) -> list[str]:
+        """Return scales currently present in the chunks table."""
+        conn = self.connect()
+        rows = conn.execute("SELECT DISTINCT scale FROM chunks ORDER BY scale").fetchall()
+        return [r["scale"] for r in rows]
+
     # --- Embedding operations ---
 
     def store_embedding(self, chunk_id: int, embedding: np.ndarray) -> None:
@@ -396,7 +429,10 @@ class ZeteoDB:
         # Strip stop words so common words don't dominate BM25 scoring.
         # "Do I love her" -> "love her" finds the passage accurately.
         stripped = _strip_stops(query)
-        match_expr = f"{column}: {stripped}"
+        terms = _WORD_RE.findall(stripped)
+        if not terms:
+            return []
+        match_expr = " ".join(f"{column}:{t}" for t in terms)
         base_query = """
             SELECT chunks_fts.rowid AS chunk_id, bm25(chunks_fts) AS score
             FROM chunks_fts
@@ -434,6 +470,7 @@ class ZeteoDB:
         conn = self.connect()
         file_count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         chunk_count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        micro_count = conn.execute("SELECT COUNT(*) FROM chunks WHERE scale='micro'").fetchone()[0]
         fine_count = conn.execute("SELECT COUNT(*) FROM chunks WHERE scale='fine'").fetchone()[0]
         coarse_count = conn.execute("SELECT COUNT(*) FROM chunks WHERE scale='coarse'").fetchone()[0]
         embedded_count = conn.execute(
@@ -442,6 +479,7 @@ class ZeteoDB:
         return {
             "files": file_count,
             "chunks": chunk_count,
+            "micro_chunks": micro_count,
             "fine_chunks": fine_count,
             "coarse_chunks": coarse_count,
             "embedded_chunks": embedded_count,

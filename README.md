@@ -2,7 +2,10 @@
 
 Offline, cross-lingual search for text files. Not a RAG tool — outputs ranked citations and excerpts for humans to read.
 
-Hybrid retrieval (BM25 + dense embeddings + ColBERT reranking) with adaptive chunking and diacritic-aware query expansion, tuned for multilingual scholarly texts.
+Search pipeline with practical presets:
+- `fast`: BM25 only
+- `balanced` (default): BM25 + dense retrieval
+- `deep`: BM25 + dense + late-interaction reranking
 
 ## Install
 
@@ -17,6 +20,8 @@ First search triggers a one-time ~1.1GB model download (BGE-M3).
 ```bash
 zeteo search "transcendental aesthetic" kant.txt
 zeteo search "φύσις" ./corpus/
+zeteo search "Do I love her" wittgenstein.txt --mode fast
+zeteo search "What does he mean by form of life?" wittgenstein.txt --mode deep
 zeteo index ./corpus           # build index
 zeteo status ./corpus          # index info
 zeteo rebuild ./corpus         # full re-index
@@ -43,7 +48,8 @@ corpus/kant.txt:2190-2194
 -k, --top-k N          Number of results (default: 10)
 --context-lines N      Lines of context around hits (default: 2)
 --json                 JSON output
---candidates N         Candidates for LI reranking (default: 100)
+--mode PRESET          Search preset: fast|balanced|deep (default: balanced)
+--candidates N         Candidates per retrieval list (default by mode)
 --expand STRATEGIES    Query expansion: folded,translit (default: folded)
 --no-bm25              Disable BM25 sparse retrieval
 --no-dense             Disable dense retrieval
@@ -53,18 +59,25 @@ corpus/kant.txt:2190-2194
 -v, --verbose          Verbose logging
 ```
 
+Mode defaults:
+- `fast`: `--no-dense --no-li`, base candidates `100`
+- `balanced`: `--no-li`, base candidates `200`
+- `deep`: full pipeline, base candidates `300`
+
+Short queries (4 terms or fewer) automatically use at least 300 candidates to protect recall.
+
 ### How it works
 
 ```
-query -> BM25 (fine + coarse chunks)  ─┐
-      -> Dense (fine + coarse chunks)  ─┼─ RRF fusion -> LI rerank -> dedup -> MMR -> results
+query -> BM25 (micro chunks)           ─┐
+      -> Dense (micro chunks, optional)┼─ RRF fusion -> (optional LI rerank) -> dedup -> MMR -> results
 ```
 
-1. **Ingestion**: files are normalized (NFC, whitespace), chunked at two scales (fine ~512 tokens, coarse ~2048 tokens), and stored in SQLite with FTS5 and embedding BLOBs.
+1. **Ingestion**: files are normalized (NFC, whitespace), chunked at three scales (micro ~96 tokens, fine ~512 tokens, coarse ~2048 tokens), and stored in SQLite with FTS5 and embedding BLOBs.
 2. **BM25**: FTS5 search with stop word removal for multi-word queries, on raw and diacritic-folded text. Greek breathings/accents and Latin macrons are stripped in the folded column, so `φύσις` matches `φυσις`.
 3. **Dense**: BGE-M3 cosine similarity over L2-normalized 1024-dim vectors.
-4. **RRF fusion**: Reciprocal Rank Fusion across up to 4 ranked lists (fine-BM25, coarse-BM25, fine-dense, coarse-dense).
-5. **LI reranking**: ColBERT-style MaxSim scoring with IDF-weighted query tokens, using the coarse chunk as context.
+4. **RRF fusion**: Reciprocal Rank Fusion across ranked lists (default micro-BM25 + micro-dense).
+5. **LI reranking (deep mode)**: ColBERT-style MaxSim scoring with IDF-weighted query tokens, using coarse context.
 6. **Post-processing**: overlapping hits are collapsed, then MMR diversifies the final list.
 
 Indexes live as sibling dotfiles: `./corpus/` produces `./.corpus.zeteo/index.sqlite.zst` (zstd-compressed, ~50% smaller). Use `--index-dir` to override.
@@ -72,6 +85,8 @@ Indexes live as sibling dotfiles: `./corpus/` produces `./.corpus.zeteo/index.sq
 ### Incremental indexing
 
 Re-running `zeteo index` or searching a previously-indexed path checks mtimes first (fast), then sha256 for changed files. Only changed files are re-chunked and re-embedded.
+
+If zeteo detects an old index format without `micro` chunks, it rebuilds that index in place.
 
 ## Eval
 

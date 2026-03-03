@@ -138,7 +138,8 @@ class TestStopWordStripping:
     """Unit tests for the _strip_stops function."""
 
     def test_strips_common_words(self):
-        assert _strip_stops("Do I love her") == "love"
+        # Keep a "soft" stop word when stripping would collapse to a single term.
+        assert _strip_stops("Do I love her") == "love her"
 
     def test_preserves_content_words(self):
         assert _strip_stops("transcendental aesthetic") == "transcendental aesthetic"

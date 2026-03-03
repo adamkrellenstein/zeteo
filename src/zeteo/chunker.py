@@ -1,12 +1,12 @@
 """Adaptive and sliding-window chunkers with multi-scale support.
 
-Produces fine and coarse chunks with coarse_group_id linkage.
+Produces micro/fine/coarse chunks with coarse_group_id linkage.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
 # Structural boundary patterns (blank line, heading, numbered section)
@@ -22,7 +22,7 @@ class Chunk:
     text: str
     start_line: int  # 1-based, in original file
     end_line: int  # 1-based, in original file
-    scale: Literal["fine", "coarse"]
+    scale: Literal["micro", "fine", "coarse"]
     coarse_group_id: int | None = None
     token_count: int = 0
 
@@ -34,6 +34,9 @@ class Chunk:
 @dataclass
 class ChunkingConfig:
     """Configuration for the chunking pipeline."""
+
+    micro_target: int = 96  # target tokens for retrieval-first chunks
+    micro_overlap: int = 24
 
     fine_target: int = 512  # target tokens for fine chunks
     fine_min: int = 128  # minimum tokens before merging with neighbor
@@ -93,13 +96,18 @@ def chunk_adaptive(
     start_line: int,
     line_offsets: list[int],
     config: ChunkingConfig,
-    scale: Literal["fine", "coarse"],
+    scale: Literal["micro", "fine", "coarse"],
 ) -> list[Chunk]:
     """Adaptive chunker: respects paragraph boundaries, packs to target token range.
 
     Falls back to sliding window for segments that exceed max tokens.
     """
-    if scale == "fine":
+    if scale == "micro":
+        target, min_tok, max_tok, overlap = (
+            config.micro_target, max(16, config.micro_target // 4),
+            max(config.micro_target * 2, config.micro_target + 32), config.micro_overlap,
+        )
+    elif scale == "fine":
         target, min_tok, max_tok, overlap = (
             config.fine_target, config.fine_min, config.fine_max, config.fine_overlap,
         )
@@ -183,7 +191,7 @@ def chunk_sliding_window(
     window_tokens: int = 512,
     overlap_tokens: int = 64,
     chars_per_token: float = 4.0,
-    scale: Literal["fine", "coarse"] = "fine",
+    scale: Literal["micro", "fine", "coarse"] = "fine",
     char_offset: int = 0,
 ) -> list[Chunk]:
     """Sliding-window chunker: fixed-size overlapping windows.
@@ -231,17 +239,17 @@ def _char_to_line(char_pos: int, line_offsets: list[int], base_line: int) -> int
 
 
 def assign_coarse_groups(
-    fine_chunks: list[Chunk], coarse_chunks: list[Chunk]
+    chunks: list[Chunk], coarse_chunks: list[Chunk]
 ) -> None:
-    """Assign each fine chunk a coarse_group_id based on which coarse chunk
+    """Assign each chunk a coarse_group_id based on which coarse chunk
     contains its midpoint line."""
-    for fc in fine_chunks:
-        mid_line = (fc.start_line + fc.end_line) // 2
+    for chunk in chunks:
+        mid_line = (chunk.start_line + chunk.end_line) // 2
         best_id = 0
         best_dist = float("inf")
         for i, cc in enumerate(coarse_chunks):
             if cc.start_line <= mid_line <= cc.end_line:
-                fc.coarse_group_id = i
+                chunk.coarse_group_id = i
                 break
             # Track closest if none contains the midpoint
             dist = min(abs(cc.start_line - mid_line), abs(cc.end_line - mid_line))
@@ -249,21 +257,21 @@ def assign_coarse_groups(
                 best_dist = dist
                 best_id = i
         else:
-            fc.coarse_group_id = best_id
+            chunk.coarse_group_id = best_id
 
     # Also set coarse chunks' own group IDs
     for i, cc in enumerate(coarse_chunks):
         cc.coarse_group_id = i
 
 
-def chunk_file(
+def chunk_file_multiscale(
     text: str,
     config: ChunkingConfig | None = None,
     chunker: str = "adaptive",
-) -> tuple[list[Chunk], list[Chunk]]:
-    """Chunk a file at both fine and coarse scales.
+) -> tuple[list[Chunk], list[Chunk], list[Chunk]]:
+    """Chunk a file at micro/fine/coarse scales.
 
-    Returns (fine_chunks, coarse_chunks).
+    Returns (micro_chunks, fine_chunks, coarse_chunks).
     """
     if config is None:
         config = ChunkingConfig()
@@ -276,7 +284,15 @@ def chunk_file(
         chunk_fn = chunk_adaptive
     else:
         def chunk_fn(text, start_line, line_offsets, config, scale):
-            if scale == "fine":
+            if scale == "micro":
+                return chunk_sliding_window(
+                    text, start_line, line_offsets,
+                    window_tokens=config.micro_target,
+                    overlap_tokens=config.micro_overlap,
+                    chars_per_token=config.chars_per_token,
+                    scale=scale,
+                )
+            elif scale == "fine":
                 return chunk_sliding_window(
                     text, start_line, line_offsets,
                     window_tokens=config.fine_target,
@@ -293,9 +309,21 @@ def chunk_file(
                     scale=scale,
                 )
 
+    micro_chunks = chunk_fn(text, 1, line_offsets, config, "micro")
     fine_chunks = chunk_fn(text, 1, line_offsets, config, "fine")
     coarse_chunks = chunk_fn(text, 1, line_offsets, config, "coarse")
 
+    assign_coarse_groups(micro_chunks, coarse_chunks)
     assign_coarse_groups(fine_chunks, coarse_chunks)
 
+    return micro_chunks, fine_chunks, coarse_chunks
+
+
+def chunk_file(
+    text: str,
+    config: ChunkingConfig | None = None,
+    chunker: str = "adaptive",
+) -> tuple[list[Chunk], list[Chunk]]:
+    """Backward-compatible helper returning fine/coarse chunks."""
+    _, fine_chunks, coarse_chunks = chunk_file_multiscale(text, config=config, chunker=chunker)
     return fine_chunks, coarse_chunks

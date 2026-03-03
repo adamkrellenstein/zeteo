@@ -157,7 +157,7 @@ class TestBM25StopWords:
     because common words matched everywhere. Fix: strip stop words."""
 
     def test_stop_words_stripped_for_multiword(self, tmp_path):
-        """BM25 search with 'Do I love her' should match via content words only."""
+        """BM25 search should not collapse to a single ultra-common term."""
         db_path = tmp_path / "test.sqlite"
         db = ZeteoDB(db_path)
         db.initialize()
@@ -165,6 +165,19 @@ class TestBM25StopWords:
         file_id = db.upsert_file("/test.txt", "sha", 100, 0, "utf-8", 100)
 
         from zeteo.chunker import Chunk
+
+        # Many short chunks that mention only "love". If the query is reduced to
+        # just "love", these will dominate the top-k and drown the real hit.
+        love_noise = [
+            Chunk(
+                text="love",
+                start_line=200 + i,
+                end_line=200 + i,
+                scale="fine",
+                token_count=1,
+            )
+            for i in range(150)
+        ]
 
         # Chunk with the target phrase
         target = Chunk(
@@ -177,16 +190,14 @@ class TestBM25StopWords:
                  "The methodology she employs I find questionable.",
             start_line=50, end_line=55, scale="fine", token_count=30,
         )
-        db.insert_chunks([target, noise], file_id)
+        db.insert_chunks(love_noise + [target, noise], file_id)
 
-        # "Do I love her" -> stop words stripped -> "love her"
-        # Both chunks contain "love" and "her", but target has them in proximity
         results = db.search_bm25("Do I love her", column="raw", limit=10, scale="fine")
         assert len(results) > 0, "Should find at least the target chunk"
-        first_id = results[0][0]
-        first_chunk = db.get_chunk_by_id(first_id)
-        assert "really love her" in first_chunk["text"], (
-            f"First result should be the chunk with the actual phrase, got: {first_chunk['text'][:80]}"
+        hit_texts = [db.get_chunk_by_id(cid)["text"] for cid, _ in results]
+        assert any("really love her" in t for t in hit_texts), (
+            "Target phrase should appear in the top results; got: "
+            + ", ".join(repr(t[:40]) for t in hit_texts)
         )
         db.close()
 

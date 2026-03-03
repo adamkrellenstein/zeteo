@@ -86,14 +86,13 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
 @click.option("--gold", default="eval/gold.jsonl", help="Path to gold.jsonl")
 @click.option("--mode", default="bm25", type=click.Choice(["bm25", "hybrid", "full"]))
 @click.option("-k", "--top-k", default=10)
-@click.option("--candidates", default=100)
+@click.option("--candidates", default=200)
 @click.option("--min-recall", default=0.0, type=float, help="Exit with code 1 if avg Recall@k < this.")
 @click.option("--save", "save_path", default=None, type=click.Path(), help="Save per-query results to JSON.")
 @click.option("--compare", "compare_path", default=None, type=click.Path(exists=True), help="Compare against a previous results file.")
 @click.option("--verbose", is_flag=True)
 def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, compare_path, verbose):
     """Run evaluation harness against the gold set."""
-    from zeteo.db import ZeteoDB
     from zeteo.index import IndexManager
     from zeteo.search import (
         search_bm25,
@@ -107,6 +106,9 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
 
     if not mgr.index_dir.exists():
         click.echo("Index not found. Run `zeteo index` first.", err=True)
+        sys.exit(1)
+    if "micro" not in set(mgr.db.list_scales()):
+        click.echo("Index format is outdated (missing micro chunks). Run `zeteo rebuild` first.", err=True)
         sys.exit(1)
 
     # Load gold set
@@ -133,6 +135,7 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
 
     click.echo(f"Evaluating {len(applicable)} queries (mode={mode}, k={top_k})")
     click.echo(f"Index: {mgr.index_dir}\n")
+    retrieval_scales = ("micro",)
 
     # Load previous results for comparison
     prev_results = {}
@@ -156,7 +159,7 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
         ranked_lists = []
 
         if mode in ("bm25", "hybrid", "full"):
-            for scale in ("fine", "coarse"):
+            for scale in retrieval_scales:
                 bm25_results = search_bm25(
                     mgr.db, query, strategies=["folded"], limit=candidates, scale=scale
                 )
@@ -168,7 +171,7 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
                 from zeteo.embed import get_query_embedding
 
                 q_emb = get_query_embedding(query)
-                for scale in ("fine", "coarse"):
+                for scale in retrieval_scales:
                     dense_results = search_dense(
                         mgr.db, q_emb, limit=candidates, scale=scale
                     )
