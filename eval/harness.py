@@ -88,11 +88,12 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
 @click.option("-k", "--top-k", default=10)
 @click.option("--candidates", default=200)
 @click.option("--no-ensure-embeddings", is_flag=True, help="Disable embedding backfill during eval (hybrid/full).")
+@click.option("--timings", "show_timings", is_flag=True, help="Print per-stage timing summary.")
 @click.option("--min-recall", default=0.0, type=float, help="Exit with code 1 if avg Recall@k < this.")
 @click.option("--save", "save_path", default=None, type=click.Path(), help="Save per-query results to JSON.")
 @click.option("--compare", "compare_path", default=None, type=click.Path(exists=True), help="Compare against a previous results file.")
 @click.option("--verbose", is_flag=True)
-def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, min_recall, save_path, compare_path, verbose):
+def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, show_timings, min_recall, save_path, compare_path, verbose):
     """Run evaluation harness against the gold set."""
     from zeteo.index import IndexManager
     from zeteo.pipeline import SearchConfig, run_search
@@ -102,6 +103,20 @@ def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, min_r
 
     if not mgr.index_dir.exists():
         click.echo("Index not found. Run `zeteo index` first.", err=True)
+        sys.exit(1)
+    try:
+        from zeteo.db import SCHEMA_VERSION
+
+        manifest_path = mgr.index_dir / "manifest.json"
+        if not manifest_path.exists():
+            click.echo("Index format is outdated (missing manifest). Run `zeteo rebuild` first.", err=True)
+            sys.exit(1)
+        manifest = json.loads(manifest_path.read_text())
+        if int(manifest.get("version", -1)) != int(SCHEMA_VERSION):
+            click.echo("Index format is outdated (version mismatch). Run `zeteo rebuild` first.", err=True)
+            sys.exit(1)
+    except Exception:
+        click.echo("Index format is outdated (manifest unreadable). Run `zeteo rebuild` first.", err=True)
         sys.exit(1)
     db_path = mgr.index_dir / "index.sqlite"
     zst_path = mgr.index_dir / "index.sqlite.zst"
@@ -181,7 +196,10 @@ def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, min_r
     all_ndcg = []
     per_tag: dict[str, dict[str, list[float]]] = {}
     per_query_results = {}
-    timing_totals: list[float] = []
+    timings_by_stage: dict[str, list[float]] = {}
+
+    def _add_timing(stage: str, value: float) -> None:
+        timings_by_stage.setdefault(stage, []).append(float(value))
 
     for entry in applicable:
         query = entry["query"]
@@ -214,7 +232,8 @@ def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, min_r
         )
         results, info = run_search(mgr.db, query, config)
         results_dicts = _to_dicts(results)
-        timing_totals.append(float(info.timings_sec.get("total", 0.0)))
+        for stage, value in info.timings_sec.items():
+            _add_timing(stage, float(value))
 
         r_at_k = recall_at_k(expected, results_dicts, top_k)
         mrr_val = mrr(expected, results_dicts)
@@ -261,12 +280,41 @@ def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, min_r
     click.echo(f"  Recall@{top_k}: {avg_recall:.3f}")
     click.echo(f"  MRR:           {avg_mrr:.3f}")
     click.echo(f"  nDCG@{top_k}:  {avg_ndcg:.3f}")
-    if timing_totals:
-        timing_totals_sorted = sorted(timing_totals)
-        p50 = timing_totals_sorted[int(0.50 * (len(timing_totals_sorted) - 1))]
-        p95 = timing_totals_sorted[int(0.95 * (len(timing_totals_sorted) - 1))]
-        avg_t = sum(timing_totals_sorted) / len(timing_totals_sorted)
+    if "total" in timings_by_stage:
+        totals = sorted(timings_by_stage["total"])
+        p50 = totals[int(0.50 * (len(totals) - 1))]
+        p95 = totals[int(0.95 * (len(totals) - 1))]
+        avg_t = sum(totals) / len(totals)
         click.echo(f"  Query time:    avg={avg_t:.3f}s  p50={p50:.3f}s  p95={p95:.3f}s")
+
+    if show_timings and timings_by_stage:
+        def _pct(values: list[float], pct: float) -> float:
+            if not values:
+                return 0.0
+            vs = sorted(values)
+            idx = int(pct * (len(vs) - 1))
+            return float(vs[idx])
+
+        stage_order = [
+            "bm25",
+            "dense_query_embed",
+            "dense_retrieve",
+            "fusion_rrf",
+            "rerank_li",
+            "dedup",
+            "mmr",
+            "total",
+        ]
+        stages = stage_order + sorted(set(timings_by_stage) - set(stage_order))
+        click.echo("\nTiming by stage (seconds):")
+        for stage in stages:
+            vals = timings_by_stage.get(stage, [])
+            if not vals:
+                continue
+            avg_s = sum(vals) / len(vals)
+            p50_s = _pct(vals, 0.50)
+            p95_s = _pct(vals, 0.95)
+            click.echo(f"  {stage:<16} avg={avg_s:.4f}  p50={p50_s:.4f}  p95={p95_s:.4f}  n={len(vals)}")
 
     if per_tag:
         click.echo(f"\nPer-tag metrics:")

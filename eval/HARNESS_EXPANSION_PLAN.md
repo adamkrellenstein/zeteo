@@ -8,6 +8,14 @@ This is a concrete roadmap for turning `eval/harness.py` into something we can t
 
 The goal is not to chase perfect metrics. The goal is to **catch regressions** and to **make improvements measurable**.
 
+## Status (as of 2026-03-03)
+
+- ✅ Shared pipeline entry point (`zeteo.pipeline.run_search`) used by both CLI and harness.
+- ✅ Per-query timing + counters recorded (and saved when using `--save`).
+- ✅ Gold validator supports `anchors` for translation / paraphrase style entries.
+- ⏳ Expand multilingual + orthography suites in `eval/gold.jsonl`.
+- ⏳ Add synthetic corpora generators for scale and edge cases.
+
 ## 0) Current State (What We Have)
 
 `eval/harness.py` today:
@@ -16,6 +24,7 @@ The goal is not to chase perfect metrics. The goal is to **catch regressions** a
 - Computes Recall@k, MRR, nDCG and basic per-tag averages.
 - Supports `--mode bm25|hybrid|full` and saving/comparing results.
 - Assumes the index already exists and is in the current format.
+- Can print per-stage timing summaries via `--timings`.
 
 This is useful, but it is not enough to validate multilingual search behavior or performance at scale.
 
@@ -105,6 +114,8 @@ Acceptance:
 - CLI output remains the same.
 - Harness and CLI return identical ranked chunk IDs for the same inputs (when configured equivalently).
 
+Status: ✅ Completed (shared pipeline extracted and wired up).
+
 ### Phase B — Add performance + stage timing
 
 Add timing and counters per query:
@@ -121,6 +132,8 @@ Collect p50/p95 per stage and overall.
 Acceptance:
 
 - Harness prints a short performance summary and can save detailed timing JSON.
+
+Status: ✅ Mostly complete (per-query timing is recorded; stage summary is available via `--timings`).
 
 ### Phase C — Multilingual / cross-lingual suites
 
@@ -189,4 +202,3 @@ If we want hybrid in CI, consider a smaller multilingual embedding model specifi
 3. Add translation + orthography suites to gold (start with 10–20 high-signal queries).
 4. Add synthetic corpus generators and a scale run command.
 5. Integrate tiers into CI.
-

@@ -10,6 +10,11 @@ zeteo is a local search CLI for text corpora.
 - Output: ranked citations with line ranges and excerpts.
 - Non-goal: answer generation.
 
+In plain terms, zeteo combines two styles of search:
+
+- **Word search**: finds passages that literally contain your query terms.
+- **Semantic search**: finds passages that *mean* something similar (including cross-lingual queries).
+
 ## 2) User-Facing Search Modes
 
 `zeteo search` exposes three presets through `--mode`.
@@ -19,12 +24,14 @@ zeteo is a local search CLI for text corpora.
   - Late interaction disabled.
   - Base candidate pool: 100.
   - Best for direct quote lookup and interactive speed.
+  - Does **not** support cross-lingual retrieval (e.g. German query → English passage).
 
 - `balanced` (default)
   - BM25 + dense retrieval.
   - Late interaction disabled.
   - Base candidate pool: 200.
   - Best default for mixed exact + semantic lookup.
+  - Enables multilingual semantic matching.
 
 - `deep`
   - BM25 + dense retrieval + late interaction rerank.
@@ -47,6 +54,9 @@ At query time:
 3. Optionally rerank fused candidates with late interaction.
 4. Deduplicate overlapping hits and diversify final output.
 5. Render citations and context lines from original files.
+
+The key design goal is to keep the default mode fast and predictable while still
+having an “accuracy escape hatch” (`deep`) for trickier queries.
 
 ## 4) Chunking and Citation Strategy
 
@@ -72,6 +82,8 @@ Citation integrity:
   - It removes common words for BM25 stability.
   - If stripping would collapse a query to one token, a nearby soft stop word can be retained (for example, `love her` instead of just `love`).
 - Query expansion currently supports folded forms (`--expand folded`) for better matching across diacritics and related orthography.
+  - Folded forms remove accents/diacritics and normalize common variants (ligatures, `ß`).
+  - A separate `--expand translit` strategy provides Greek → Latin transliteration for BM25.
 
 ## 6) Storage and Index Lifecycle
 

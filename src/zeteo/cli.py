@@ -99,6 +99,20 @@ def _has_legacy_fts_schema(mgr: "IndexManager") -> bool:
         return False
 
 
+def _has_outdated_manifest(mgr: "IndexManager") -> bool:
+    """Return True if the index manifest version doesn't match this build."""
+    try:
+        from zeteo.db import SCHEMA_VERSION
+
+        manifest_path = mgr.index_dir / "manifest.json"
+        if not manifest_path.exists():
+            return True
+        data = json_mod.loads(manifest_path.read_text())
+        return int(data.get("version", -1)) != int(SCHEMA_VERSION)
+    except Exception:
+        return True
+
+
 def _candidate_budget(query: str, base: int) -> int:
     from zeteo.pipeline import candidate_budget
 
@@ -180,6 +194,135 @@ def _format_result(r, context: int = 2, query: str = "", color: bool = False) ->
     return "\n".join(parts)
 
 
+def _display_window(
+    start_line: int,
+    end_line: int,
+    context: int,
+) -> tuple[int, int]:
+    """Compute the line window that would be displayed for a single result.
+
+    Mirrors the range logic in _get_context_lines (without file-length clamping).
+    Returns (start_line_inclusive, end_line_inclusive), 1-based.
+    """
+    start_line = max(1, start_line)
+    end_line = max(start_line, end_line)
+    if context <= 0:
+        return start_line, end_line
+
+    chunk_size = end_line - start_line + 1
+    max_excerpt = 2 * context + 1
+    win_start = max(1, start_line - context)
+    if chunk_size <= max_excerpt:
+        win_end = end_line + context
+    else:
+        # _get_context_lines shows context-before + first max_excerpt lines of the chunk
+        win_end = start_line + max_excerpt - 1
+    return win_start, max(win_start, win_end)
+
+
+def _cluster_overlapping_display_windows(
+    results: list["SearchResult"],
+    context: int,
+) -> list[dict]:
+    """Cluster adjacent results whose display windows overlap.
+
+    Clustering is done in the already-ranked display order (stable): we only
+    merge with the immediately preceding cluster when:
+      - same file, and
+      - the two display windows overlap (or touch by 1 line).
+    """
+    clusters: list[dict] = []
+    for r in results:
+        win_start, win_end = _display_window(r.start_line, r.end_line, context)
+        if (
+            clusters
+            and clusters[-1]["file_path"] == r.file_path
+            and win_start <= clusters[-1]["win_end"] + 1
+            and win_end >= clusters[-1]["win_start"] - 1
+        ):
+            clusters[-1]["results"].append(r)
+            clusters[-1]["win_start"] = min(clusters[-1]["win_start"], win_start)
+            clusters[-1]["win_end"] = max(clusters[-1]["win_end"], win_end)
+        else:
+            clusters.append(
+                {
+                    "file_path": r.file_path,
+                    "results": [r],
+                    "win_start": win_start,
+                    "win_end": win_end,
+                }
+            )
+    return clusters
+
+
+def _format_cluster_context(
+    file_path: str,
+    results: list["SearchResult"],
+    win_start: int,
+    win_end: int,
+    query: str,
+    color: bool,
+) -> list[str]:
+    """Format a single merged context block for multiple results in one file."""
+    try:
+        from zeteo.encoding import decode_file
+
+        text, _ = decode_file(Path(file_path))
+        lines = text.split("\n")
+    except OSError:
+        return []
+
+    # Clamp window to the file bounds (1-based -> 0-based conversion).
+    win_start = max(1, win_start)
+    win_end = min(len(lines), max(win_start, win_end))
+    start_i = win_start - 1
+    end_i_excl = win_end  # already 1-based inclusive
+
+    pat = _build_highlight_re(query) if query else None
+
+    # Precompute which lines are in any hit range, and which are "semantic-only".
+    hit_ranges = [(r.start_line, r.end_line) for r in results]
+    semantic_ranges = [
+        (r.start_line, r.end_line)
+        for r in results
+        if (not r.bm25_score) and (r.dense_score or r.li_score)
+    ]
+
+    def _in_any(ranges: list[tuple[int, int]], lineno: int) -> bool:
+        return any(a <= lineno <= b for a, b in ranges)
+
+    out: list[str] = []
+    for i in range(start_i, end_i_excl):
+        lineno_1b = i + 1
+        is_hit = _in_any(hit_ranges, lineno_1b)
+        is_semantic_hit = _in_any(semantic_ranges, lineno_1b)
+
+        lineno = _c(f"{lineno_1b:>6}", _GREEN, color)
+        sep = _c("|", _DIM, color)
+
+        line_text = lines[i]
+        has_lex = pat.search(line_text) if pat is not None else False
+        semantic_only = is_semantic_hit and not has_lex
+
+        if is_hit:
+            prefix = _c("~", _MAGENTA, color) if semantic_only else _c(">", _BOLD, color)
+        else:
+            prefix = " "
+
+        if has_lex:
+            content = _highlight(line_text, pat, color)
+        elif semantic_only:
+            # Cross-lingual / semantic-only matches won't have literal token overlap.
+            # Emphasize the matched region without pretending we know the exact word alignment.
+            content = _c(line_text, _MAGENTA, color)
+        else:
+            content = line_text
+
+        out.append(f"{prefix} {lineno} {sep} {content}")
+
+    return out
+
+
 def _result_to_dict(r) -> dict:
     """Convert a search result to a JSON-serializable dict."""
     return {
@@ -218,14 +361,14 @@ def main():
 @click.option("-k", "--top-k", default=10, help="Number of results to return.")
 @click.option("--context-lines", default=2, help="Lines of context around each hit.")
 @click.option("--json", "json_output", is_flag=True, help="Machine-readable JSON output.")
-@click.option("--mode", type=click.Choice(["fast", "balanced", "deep"]), default="balanced", help="Search preset.")
-@click.option("--candidates", default=None, type=int, help="Candidates per retrieval list.")
-@click.option("--expand", "strategies", default="folded", help="Comma-separated expansion strategies.")
-@click.option("--no-bm25", is_flag=True, help="Disable BM25.")
-@click.option("--no-dense", is_flag=True, help="Disable dense retrieval.")
-@click.option("--no-li", is_flag=True, help="Disable late-interaction reranking.")
+@click.option("--mode", type=click.Choice(["fast", "balanced", "deep"]), default="balanced", help="Search preset (fast=exact, balanced=semantic, deep=slower).")
+@click.option("--candidates", default=None, type=int, help="Candidates per retrieval stage (higher = slower, better recall).")
+@click.option("--expand", "strategies", default="folded", help="Query expansions for BM25 (e.g. folded,translit).")
+@click.option("--no-bm25", is_flag=True, help="Disable word/phrase search (BM25).")
+@click.option("--no-dense", is_flag=True, help="Disable semantic search (also disables cross-lingual matching).")
+@click.option("--no-li", is_flag=True, help="Disable the slow reranker used by deep mode.")
 @click.option("--color", type=click.Choice(["auto", "always", "never"]), default="auto", help="Color output.")
-@click.option("--index-dir", type=click.Path(), default=None, help="Override index directory location.")
+@click.option("--index-dir", type=click.Path(), default=None, help="Override where the index is stored.")
 @click.option("-v", "--verbose", is_flag=True, help="Verbose logging.")
 def search(query, path, top_k, context_lines, json_output, mode, candidates, strategies, no_bm25, no_dense, no_li, color, index_dir, verbose):
     """Search indexed files for a query."""
@@ -247,6 +390,12 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
 
     if not mgr.index_dir.exists():
         click.echo("No index found. Building index...", err=True)
+        _do_index(mgr, embeddings=not no_dense)
+    elif _has_outdated_manifest(mgr):
+        click.echo("Index format is outdated (version mismatch). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
         _do_index(mgr, embeddings=not no_dense)
     elif _has_legacy_uncompressed_db(mgr):
         click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
@@ -318,10 +467,31 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
         output = [_result_to_dict(r) for r in results]
         click.echo(json_mod.dumps(output, indent=2))
     else:
-        for i, r in enumerate(results):
-            if i > 0:
-                click.echo("")
-            click.echo(_format_result(r, context=context_lines, query=query, color=use_color))
+        if context_lines <= 0:
+            for i, r in enumerate(results):
+                if i > 0:
+                    click.echo("")
+                click.echo(_format_result(r, context=0, query=query, color=use_color))
+        else:
+            clusters = _cluster_overlapping_display_windows(results, context=context_lines)
+            for i, c in enumerate(clusters):
+                if i > 0:
+                    click.echo("")
+
+                for r in c["results"]:
+                    click.echo(_format_result(r, context=0, query=query, color=use_color))
+
+                ctx_lines = _format_cluster_context(
+                    c["file_path"],
+                    c["results"],
+                    c["win_start"],
+                    c["win_end"],
+                    query=query,
+                    color=use_color,
+                )
+                if ctx_lines:
+                    click.echo("")
+                    click.echo("\n".join(ctx_lines))
 
     mgr.db.close()
 
@@ -339,6 +509,11 @@ def index(path, index_dir, verbose):
     idx_dir = Path(index_dir) if index_dir else None
     mgr = IndexManager(target, index_dir=idx_dir)
     if mgr.index_dir.exists():
+        if _has_outdated_manifest(mgr):
+            click.echo("Index format is outdated (version mismatch). Rebuilding...", err=True)
+            mgr.db.close()
+            shutil.rmtree(mgr.index_dir, ignore_errors=True)
+            mgr = IndexManager(target, index_dir=idx_dir)
         if _has_legacy_uncompressed_db(mgr):
             click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
             mgr.db.close()
@@ -420,6 +595,11 @@ def status(path, index_dir):
         click.echo("No index found.")
         return
 
+    if _has_outdated_manifest(mgr):
+        click.echo(f"Index: {mgr.index_dir}")
+        click.echo(f"Target: {mgr.target}")
+        click.echo("Format: outdated (version mismatch; run rebuild)")
+        return
     if _has_legacy_uncompressed_db(mgr):
         click.echo(f"Index: {mgr.index_dir}")
         click.echo(f"Target: {mgr.target}")

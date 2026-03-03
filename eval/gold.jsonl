@@ -2,11 +2,11 @@
 {"id": "kant-transcendental-aesthetic", "query": "transcendental aesthetic science of sensibility", "file": "kant.critique-of-pure-reason.txt", "expect_lines": [[2191, 2200]], "tags": ["en", "epistemology"]}
 {"id": "kant-thing-in-itself", "query": "thing in itself noumenon phenomenon", "file": "kant.critique-of-pure-reason.txt", "expect_lines": [[1035, 1050]], "tags": ["en", "metaphysics"]}
 {"id": "kant-apriori", "query": "cognition established upon a priori grounds absolutely necessary", "file": "kant.critique-of-pure-reason.txt", "expect_lines": [[535, 545]], "tags": ["en", "epistemology"]}
-{"id": "kant-ding-xling", "query": "Ding an sich", "file": "kant.critique-of-pure-reason.txt", "expect_lines": [[1035, 1050]], "tags": ["de-en", "cross-lingual"]}
+{"id": "kant-ding-xling", "query": "Ding an sich", "file": "kant.critique-of-pure-reason.txt", "expect_lines": [[1035, 1050]], "anchors": ["thing in itself"], "tags": ["de-en", "cross-lingual"]}
 {"id": "spengler-faustian-man", "query": "Faustian man Parzeval Hamlet Don Quixote", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1045, 1055]], "tags": ["en", "cultural-history"]}
 {"id": "spengler-magian", "query": "Magian world-sense apocalyptic Persian Jewish", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1275, 1285]], "tags": ["en", "cultural-history"]}
 {"id": "spengler-destiny", "query": "philosophy of destiny new outlook on history", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[280, 295]], "tags": ["en", "philosophy-of-history"]}
-{"id": "spengler-kultur-xling", "query": "Kultur und Zivilisation", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1960, 2010]], "tags": ["de-en", "cross-lingual"]}
+{"id": "spengler-kultur-xling", "query": "Kultur und Zivilisation", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[1960, 2010]], "anchors": ["Culture has its own Civilization"], "tags": ["de-en", "cross-lingual"]}
 {"id": "witt-form-of-life", "query": "imagine a language means to imagine a form of life", "file": "wittgenstein.collected-works.txt", "expect_lines": [[41015, 41025]], "tags": ["en", "philosophy-of-language"]}
 {"id": "witt-language-game", "query": "language-game speaking is part of an activity", "file": "wittgenstein.collected-works.txt", "expect_lines": [[41055, 41070]], "tags": ["en", "philosophy-of-language"]}
 {"id": "witt-love-her-de", "query": "Liebe ich sie", "file": "wittgenstein.collected-works.txt", "expect_lines": [[44325, 44327]], "anchors": ["Do I really love her"], "tags": ["de", "translation", "cross-lingual", "semantic"]}
@@ -21,5 +21,5 @@
 {"id": "paraphrase-limits-of-language", "query": "the boundaries of what can be said", "file": "wittgenstein.collected-works.txt", "expect_lines": [[2072, 2084]], "anchors": ["The limits of my language mean the limits of my world"], "tags": ["en", "paraphrase", "semantic"]}
 {"id": "paraphrase-knowing-subject", "query": "how the knower relates to what is known", "file": "schelling.system-of-transcendental-idealism.txt", "expect_lines": [[310, 320], [795, 810]], "tags": ["en", "paraphrase"]}
 {"id": "rare-term-makrokosmos", "query": "Makrokosmos", "file": "spengler.the-decline-of-the-west.txt", "expect_lines": [[420, 435]], "tags": ["de", "rare-term"]}
-{"id": "rare-term-sprachspiel", "query": "Sprachspiel", "file": "wittgenstein.collected-works.txt", "expect_lines": [[22400, 22410]], "tags": ["de", "rare-term", "cross-lingual"]}
+{"id": "rare-term-sprachspiel", "query": "Sprachspiel", "file": "wittgenstein.collected-works.txt", "expect_lines": [[22400, 22410]], "anchors": ["Sprachspiele"], "tags": ["de", "rare-term", "cross-lingual"]}
 {"id": "witt-love-introspection", "query": "Do I really love her pretending to myself", "file": "wittgenstein.collected-works.txt", "expect_lines": [[44322, 44330]], "tags": ["en", "introspection"]}

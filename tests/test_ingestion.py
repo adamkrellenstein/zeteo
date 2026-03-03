@@ -159,6 +159,11 @@ class TestExpansion:
         assert fold_diacritics("café") == "cafe"
         assert fold_diacritics("naïve") == "naive"
 
+    def test_fold_diacritics_ligatures_and_sz(self):
+        assert fold_diacritics("of\uFB01ce") == "office"  # ﬁ ligature
+        assert fold_diacritics("groß") == "gross"  # ß -> ss
+        assert fold_diacritics("ẞ") == "SS"  # uppercase sharp s
+
     def test_transliterate_greek(self):
         result = transliterate_greek("φύσις")
         assert result == "phusis"

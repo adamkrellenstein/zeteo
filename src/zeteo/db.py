@@ -66,7 +66,9 @@ def _strip_stops(query: str) -> str:
 
     return " ".join(content)
 
-SCHEMA_VERSION = 1
+# Index format version. Bump when on-disk layout or derived columns change
+# in a way that requires a rebuild (zeteo does not support legacy indexes).
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;

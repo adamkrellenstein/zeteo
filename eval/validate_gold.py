@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Validate gold.jsonl entries against the actual corpus files.
+"""Validate `eval/gold.jsonl` entries against the actual corpus files.
 
-For each entry, reads the expected line range and checks that at least one
-query term (after stop word removal) appears in those lines.
+For each entry and each expected line range, this script checks that the
+expected region contains *some* evidence that the gold entry is pointed at
+the right place:
+
+- If the entry provides `anchors`, at least one anchor string must appear
+  (substring match, case-insensitive) within the expected region.
+- Otherwise, at least one content-bearing query term must appear as a whole
+  word within the expected region (after stop-word removal).
+
+This is intentionally conservative: it catches obvious mistakes (wrong line
+numbers, wrong file, overly-broad ranges) without trying to "understand"
+semantic relevance.
 
 Usage:
     uv run python eval/validate_gold.py eval/corpus/
+    .venv/bin/python eval/validate_gold.py eval/corpus/
 """
 
 from __future__ import annotations

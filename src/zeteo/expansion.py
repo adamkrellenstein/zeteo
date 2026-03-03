@@ -11,15 +11,20 @@ import unicodedata
 
 
 def fold_diacritics(text: str) -> str:
-    """Remove diacritics from text while preserving base characters.
+    """Fold text for matching across common orthography differences.
 
-    Handles Greek breathings, accents, Latin macrons, ligatures, etc.
-    Works by decomposing to NFD and stripping combining marks.
+    This is intentionally small and offline:
+
+    - Strip combining marks (Greek breathings/accents, Latin macrons, etc.).
+    - Normalize compatibility ligatures (e.g. ﬁ -> fi).
+    - Normalize a few common single-character variants (e.g. ß -> ss).
     """
-    # Normalize to NFD (decomposed form)
-    nfd = unicodedata.normalize("NFD", text)
+    # Normalize to NFKD (decomposed + compatibility)
+    nfkd = unicodedata.normalize("NFKD", text)
     # Remove combining marks (category M)
-    stripped = "".join(c for c in nfd if unicodedata.category(c)[0] != "M")
+    stripped = "".join(c for c in nfkd if unicodedata.category(c)[0] != "M")
+    # Normalize ß/ẞ explicitly (casefold would be broader than we want here).
+    stripped = stripped.replace("ß", "ss").replace("ẞ", "SS")
     # Re-normalize to NFC
     return unicodedata.normalize("NFC", stripped)
 

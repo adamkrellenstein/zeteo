@@ -10,7 +10,7 @@ from pathlib import Path
 
 from zeteo import __version__
 from zeteo.chunker import ChunkingConfig, chunk_file_multiscale
-from zeteo.db import ZeteoDB
+from zeteo.db import SCHEMA_VERSION, ZeteoDB
 from zeteo.discovery import discover_files
 from zeteo.encoding import decode_file
 from zeteo.normalize import normalize_minimal
@@ -219,6 +219,3 @@ class IndexManager:
             except OSError:
                 return True
         return False
-
-
-SCHEMA_VERSION = 1

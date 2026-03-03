@@ -12,6 +12,9 @@ from zeteo.cli import (
     _mode_defaults,
     _c,
     _format_result,
+    _display_window,
+    _cluster_overlapping_display_windows,
+    _format_cluster_context,
     _get_context_lines,
     _highlight,
     _BOLD,
@@ -277,3 +280,66 @@ class TestFormatResult:
         r = _make_result(file_path=abs_path)
         output = _format_result(r, context=0, color=False)
         assert output.startswith("corpus/test.txt:")
+
+
+class TestDisplayWindowClustering:
+    def test_display_window_matches_small_chunk(self):
+        # For a small chunk, the window is symmetric: [start-context, end+context].
+        assert _display_window(10, 12, context=2) == (8, 14)
+
+    def test_display_window_truncates_large_chunk(self):
+        # For a large chunk, _get_context_lines shows only the first (2*context+1) lines
+        # of the chunk (plus context-before), so the display window ends at start+max_excerpt-1.
+        assert _display_window(100, 300, context=2) == (98, 104)
+
+    def test_clusters_adjacent_overlaps_same_file(self):
+        r1 = _make_result(file_path="a.txt", start_line=10, end_line=10, bm25_score=-1.0)
+        r2 = _make_result(file_path="a.txt", start_line=12, end_line=12, bm25_score=-1.0)
+        r3 = _make_result(file_path="a.txt", start_line=100, end_line=100, bm25_score=-1.0)
+        clusters = _cluster_overlapping_display_windows([r1, r2, r3], context=2)
+        assert len(clusters) == 2
+        assert len(clusters[0]["results"]) == 2
+        assert len(clusters[1]["results"]) == 1
+
+    def test_no_cross_file_merging(self):
+        r1 = _make_result(file_path="a.txt", start_line=10, end_line=10, bm25_score=-1.0)
+        r2 = _make_result(file_path="b.txt", start_line=11, end_line=11, bm25_score=-1.0)
+        clusters = _cluster_overlapping_display_windows([r1, r2], context=10)
+        assert len(clusters) == 2
+
+    def test_out_of_order_disjoint_windows_do_not_merge(self):
+        # In relevance-ranked output, line ranges can be out-of-order. Clustering must
+        # only merge windows that actually overlap, not merely those that start earlier.
+        r1 = _make_result(file_path="a.txt", start_line=100, end_line=100, bm25_score=-1.0)
+        r2 = _make_result(file_path="a.txt", start_line=10, end_line=10, bm25_score=-1.0)
+        clusters = _cluster_overlapping_display_windows([r1, r2], context=2)
+        assert len(clusters) == 2
+
+
+class TestSemanticHighlighting:
+    def test_semantic_only_lines_are_marked(self):
+        lines = [
+            "Intro",
+            "Do I really love her, or am I only pretending to myself?",
+            "Outro",
+        ]
+        path = _make_test_file(lines)
+        # Dense-only hit covering the English line; query is German (no lexical overlap).
+        r = _make_result(
+            file_path=path,
+            start_line=2,
+            end_line=2,
+            bm25_score=0.0,
+            dense_score=0.5,
+        )
+        ctx = _format_cluster_context(
+            file_path=path,
+            results=[r],
+            win_start=1,
+            win_end=3,
+            query="Liebe ich sie",
+            color=False,
+        )
+        # The hit line should be marked as semantic (~), not lexical (>).
+        assert ctx[1].startswith("~")
+        assert "love her" in ctx[1]
