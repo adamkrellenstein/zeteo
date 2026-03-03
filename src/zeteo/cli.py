@@ -74,6 +74,12 @@ def _has_micro_scale(mgr: "IndexManager") -> bool:
     return "micro" in set(mgr.db.list_scales())
 
 
+def _has_legacy_uncompressed_db(mgr: "IndexManager") -> bool:
+    db_path = mgr.db.db_path
+    zst_path = db_path.with_suffix(".sqlite.zst")
+    return db_path.exists() and not zst_path.exists()
+
+
 def _candidate_budget(query: str, base: int) -> int:
     """Expand candidate pool for short queries to protect recall."""
     terms = re.findall(r"\w+", query, flags=re.UNICODE)
@@ -227,6 +233,12 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
     if not mgr.index_dir.exists():
         click.echo("No index found. Building index...", err=True)
         _do_index(mgr)
+    elif _has_legacy_uncompressed_db(mgr):
+        click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
+        mgr.db.close()
+        shutil.rmtree(mgr.index_dir, ignore_errors=True)
+        mgr = IndexManager(target, index_dir=idx_dir)
+        _do_index(mgr)
     elif not _has_micro_scale(mgr):
         click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
         mgr.db.close()
@@ -322,11 +334,17 @@ def index(path, index_dir, verbose):
     target = Path(path).resolve()
     idx_dir = Path(index_dir) if index_dir else None
     mgr = IndexManager(target, index_dir=idx_dir)
-    if mgr.index_dir.exists() and not _has_micro_scale(mgr):
-        click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
+    if mgr.index_dir.exists():
+        if _has_legacy_uncompressed_db(mgr):
+            click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
+            mgr.db.close()
+            shutil.rmtree(mgr.index_dir, ignore_errors=True)
+            mgr = IndexManager(target, index_dir=idx_dir)
+        elif not _has_micro_scale(mgr):
+            click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
+            mgr.db.close()
+            shutil.rmtree(mgr.index_dir, ignore_errors=True)
+            mgr = IndexManager(target, index_dir=idx_dir)
     _do_index(mgr)
     mgr.db.close()
 
@@ -388,6 +406,12 @@ def status(path, index_dir):
 
     if not mgr.index_dir.exists():
         click.echo("No index found.")
+        return
+
+    if _has_legacy_uncompressed_db(mgr):
+        click.echo(f"Index: {mgr.index_dir}")
+        click.echo(f"Target: {mgr.target}")
+        click.echo("Format: outdated (legacy uncompressed DB; run rebuild)")
         return
 
     stats = mgr.db.stats()

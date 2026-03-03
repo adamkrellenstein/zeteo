@@ -107,6 +107,11 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
     if not mgr.index_dir.exists():
         click.echo("Index not found. Run `zeteo index` first.", err=True)
         sys.exit(1)
+    db_path = mgr.index_dir / "index.sqlite"
+    zst_path = mgr.index_dir / "index.sqlite.zst"
+    if db_path.exists() and not zst_path.exists():
+        click.echo("Index format is outdated (legacy uncompressed DB). Run `zeteo rebuild` first.", err=True)
+        sys.exit(1)
     if "micro" not in set(mgr.db.list_scales()):
         click.echo("Index format is outdated (missing micro chunks). Run `zeteo rebuild` first.", err=True)
         sys.exit(1)

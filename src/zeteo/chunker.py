@@ -318,12 +318,3 @@ def chunk_file_multiscale(
 
     return micro_chunks, fine_chunks, coarse_chunks
 
-
-def chunk_file(
-    text: str,
-    config: ChunkingConfig | None = None,
-    chunker: str = "adaptive",
-) -> tuple[list[Chunk], list[Chunk]]:
-    """Backward-compatible helper returning fine/coarse chunks."""
-    _, fine_chunks, coarse_chunks = chunk_file_multiscale(text, config=config, chunker=chunker)
-    return fine_chunks, coarse_chunks

@@ -144,8 +144,7 @@ class ZeteoDB:
 
     On-disk format is zstd-compressed (.sqlite.zst).  On open the file is
     decompressed to a working .sqlite; on close it is recompressed and the
-    uncompressed file is removed.  If only a bare .sqlite exists (old index
-    or crash recovery), it is used directly and compressed on close.
+    uncompressed file is removed.
     """
 
     def __init__(self, db_path: Path) -> None:
@@ -175,9 +174,13 @@ class ZeteoDB:
         if self._conn is not None:
             return self._conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # Decompress if only .zst exists
+        # Decompress if only .zst exists.
         if self._zst_path.exists() and not self.db_path.exists():
             self._decompress()
+        elif self.db_path.exists() and not self._zst_path.exists():
+            raise RuntimeError(
+                "Legacy uncompressed index DB is not supported. Rebuild the index."
+            )
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")

@@ -53,7 +53,7 @@ At query time:
 zeteo indexes multiple chunk scales:
 
 - `micro` (target ~96 tokens): primary retrieval unit.
-- `fine` (target ~512 tokens): compatibility and broader context.
+- `fine` (target ~512 tokens): broader context windows.
 - `coarse` (target ~2048 tokens): grouping and rerank context.
 
 Why `micro` is primary:
@@ -81,9 +81,10 @@ Citation integrity:
 - Index is built automatically on first search.
 - Incremental updates detect changed files by mtime and hash checks.
 
-Compatibility:
+Index compatibility policy:
 
-- Old indexes without `micro` are treated as outdated and rebuilt in place.
+- zeteo does not maintain read compatibility with legacy index layouts.
+- Any outdated index format is deleted and rebuilt in place.
 
 ## 7) Why This Architecture
 

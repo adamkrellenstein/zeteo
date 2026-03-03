@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from zeteo.chunker import ChunkingConfig, chunk_file, assign_coarse_groups
+from zeteo.chunker import ChunkingConfig, chunk_file_multiscale, assign_coarse_groups
 from zeteo.db import ZeteoDB
 from zeteo.discovery import discover_files, is_binary
 from zeteo.encoding import decode_file
@@ -118,7 +118,7 @@ class TestNormalization:
 class TestChunking:
     def test_chunk_file_basic(self):
         text = "\n\n".join([f"Paragraph {i}. " * 20 for i in range(20)])
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         assert len(fine) > 0
         assert len(coarse) > 0
         assert all(c.scale == "fine" for c in fine)
@@ -126,20 +126,20 @@ class TestChunking:
 
     def test_coarse_group_assignment(self):
         text = "\n\n".join([f"Paragraph {i}. " * 20 for i in range(20)])
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         for fc in fine:
             assert fc.coarse_group_id is not None
 
     def test_chunk_preserves_text(self):
         text = "Short text that should be one chunk."
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         assert len(fine) >= 1
         assert fine[0].text.strip() == text.strip()
 
     def test_citation_round_trip(self):
         lines = [f"Line {i}: some content here." for i in range(1, 101)]
         text = "\n".join(lines)
-        fine, _ = chunk_file(text)
+        _, fine, _ = chunk_file_multiscale(text)
         for chunk in fine:
             # Verify line numbers are within bounds
             assert 1 <= chunk.start_line <= 100

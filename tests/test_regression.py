@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from zeteo.chunker import ChunkingConfig, chunk_file, chunk_adaptive
+from zeteo.chunker import ChunkingConfig, chunk_file_multiscale, chunk_adaptive
 from zeteo.db import ZeteoDB
 from zeteo.normalize import build_line_table
 from zeteo.search import SearchResult, deduplicate_results
@@ -32,7 +32,7 @@ class TestChunkerLineRanges:
     def test_start_line_never_exceeds_end_line(self):
         """No chunk should have start_line > end_line."""
         text = self._make_text_with_repeats()
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         for chunk in fine + coarse:
             assert chunk.start_line <= chunk.end_line, (
                 f"Inverted line range: start={chunk.start_line} > end={chunk.end_line} "
@@ -43,7 +43,7 @@ class TestChunkerLineRanges:
         """Chunks should reference actual lines in the text, not out-of-bounds."""
         text = self._make_text_with_repeats()
         total_lines = text.count("\n") + 1
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         for chunk in fine + coarse:
             assert chunk.start_line >= 1
             assert chunk.end_line <= total_lines
@@ -51,7 +51,7 @@ class TestChunkerLineRanges:
     def test_chunks_monotonically_ordered(self):
         """Within the same scale, chunks should appear in text order."""
         text = self._make_text_with_repeats()
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         for chunks in [fine, coarse]:
             for i in range(1, len(chunks)):
                 assert chunks[i].start_line >= chunks[i - 1].start_line, (
@@ -66,7 +66,7 @@ class TestChunkerLineRanges:
             # Cycle through 10 unique lines — lots of repeats
             lines.append(f"Line pattern {i % 10}: Some text that repeats often in the document.")
         text = "\n".join(lines)
-        fine, coarse = chunk_file(text)
+        _, fine, coarse = chunk_file_multiscale(text)
         for chunk in fine + coarse:
             assert chunk.start_line <= chunk.end_line
 
@@ -130,12 +130,11 @@ class TestZstdCompression:
         assert row["path"] == "/test.txt"
         db2.close()
 
-    def test_legacy_uncompressed_db(self, tmp_path):
-        """Old indexes without .zst should still work."""
+    def test_legacy_uncompressed_db_rejected(self, tmp_path):
+        """Legacy bare .sqlite files should require rebuild."""
         import sqlite3
 
         db_path = tmp_path / "test.sqlite"
-        # Create a bare sqlite file (no .zst)
         conn = sqlite3.connect(str(db_path))
         conn.execute("CREATE TABLE t(x)")
         conn.execute("INSERT INTO t VALUES (42)")
@@ -143,13 +142,8 @@ class TestZstdCompression:
         conn.close()
 
         db = ZeteoDB(db_path)
-        conn = db.connect()
-        row = conn.execute("SELECT x FROM t").fetchone()
-        assert row[0] == 42
-        db.close()
-
-        # After close, it should now be compressed
-        assert db_path.with_suffix(".sqlite.zst").exists()
+        with pytest.raises(RuntimeError, match="Legacy uncompressed index DB"):
+            db.connect()
 
 
 class TestBM25StopWords:

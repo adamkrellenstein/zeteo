@@ -86,7 +86,7 @@ Indexes live as sibling dotfiles: `./corpus/` produces `./.corpus.zeteo/index.sq
 
 Re-running `zeteo index` or searching a previously-indexed path checks mtimes first (fast), then sha256 for changed files. Only changed files are re-chunked and re-embedded.
 
-If zeteo detects an old index format without `micro` chunks, it rebuilds that index in place.
+zeteo does not preserve legacy index formats. If it detects an outdated layout (for example, missing `micro` chunks or a legacy uncompressed DB), it deletes that index and rebuilds in place.
 
 ## Eval
 
