@@ -100,21 +100,15 @@ def _has_legacy_fts_schema(mgr: "IndexManager") -> bool:
 
 
 def _candidate_budget(query: str, base: int) -> int:
-    """Expand candidate pool for short queries to protect recall."""
-    terms = re.findall(r"\w+", query, flags=re.UNICODE)
-    if len(terms) <= 4:
-        return max(base, 300)
-    return base
+    from zeteo.pipeline import candidate_budget
+
+    return candidate_budget(query, base)
 
 
 def _mode_defaults(mode: str) -> tuple[bool, bool, bool, int]:
-    """Return default (no_bm25, no_dense, no_li, candidates) for a mode."""
-    if mode == "fast":
-        return False, True, True, 100
-    if mode == "deep":
-        return False, False, False, 300
-    # balanced
-    return False, False, True, 200
+    from zeteo.pipeline import mode_defaults
+
+    return mode_defaults(mode)
 
 
 def _get_context_lines(
@@ -237,14 +231,7 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
     """Search indexed files for a query."""
     _setup_logging(verbose)
     from zeteo.index import IndexManager
-    from zeteo.search import (
-        search_bm25,
-        search_dense,
-        reciprocal_rank_fusion,
-        deduplicate_results,
-        mmr_diversify,
-        populate_fts_folded_missing,
-    )
+    from zeteo.search import populate_fts_folded_missing
 
     strategy_list = [s.strip() for s in strategies.split(",") if s.strip()]
     mode_no_bm25, mode_no_dense, mode_no_li, mode_candidates = _mode_defaults(mode)
@@ -252,7 +239,6 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
     no_dense = no_dense or mode_no_dense
     no_li = no_li or mode_no_li
     base_candidates = candidates if candidates is not None else mode_candidates
-    candidate_limit = _candidate_budget(query, base_candidates)
     retrieval_scales = ("micro",)
 
     target = Path(path).resolve()
@@ -299,38 +285,24 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
             except (ImportError, Exception) as e:
                 log.debug("Embedding backfill unavailable: %s", e)
 
-    ranked_lists = []
+    from zeteo.pipeline import SearchConfig, run_search
 
-    # BM25 across selected scales
-    if not no_bm25:
-        for scale in retrieval_scales:
-            bm25_results = search_bm25(
-                mgr.db, query, strategies=strategy_list, limit=candidate_limit, scale=scale,
-            )
-            if bm25_results:
-                ranked_lists.append(bm25_results)
-
-    # Dense retrieval across selected scales
-    dense_error: Exception | None = None
-    if not no_dense:
-        try:
-            from zeteo.embed import embed_missing_chunks, get_query_embedding
-
-            q_emb = get_query_embedding(query)
-            for scale in retrieval_scales:
-                dense_results = search_dense(mgr.db, q_emb, limit=candidate_limit, scale=scale)
-                if not dense_results:
-                    embedded = embed_missing_chunks(mgr.db, scales=(scale,))
-                    if embedded:
-                        dense_results = search_dense(mgr.db, q_emb, limit=candidate_limit, scale=scale)
-                if dense_results:
-                    ranked_lists.append(dense_results)
-        except (ImportError, Exception) as e:
-            dense_error = e
-            log.debug("Dense retrieval unavailable: %s", e)
-
-    if not ranked_lists:
-        if dense_error is not None:
+    config = SearchConfig(
+        strategies=strategy_list,
+        retrieval_scales=retrieval_scales,
+        base_candidates=base_candidates,
+        use_bm25=not no_bm25,
+        use_dense=not no_dense,
+        use_li=not no_li,
+        ensure_folded=True,
+        ensure_embeddings=True,
+        dedup=True,
+        diversify=True,
+        limit=top_k,
+    )
+    results, info = run_search(mgr.db, query, config)
+    if not results:
+        if "dense" in info.errors:
             click.echo(
                 "No results found (dense retrieval failed; run with -v for details).",
                 err=True,
@@ -340,32 +312,13 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
         mgr.db.close()
         return
 
-    # RRF fusion
-    if len(ranked_lists) > 1:
-        fused = reciprocal_rank_fusion(*ranked_lists)
-    else:
-        fused = ranked_lists[0]
-
-    # Late-interaction reranking
-    if not no_li and len(fused) > 0:
-        try:
-            from zeteo.rerank import rerank_late_interaction
-
-            fused = rerank_late_interaction(fused[:candidate_limit], query, mgr.db)
-        except (ImportError, Exception) as e:
-            log.debug("LI reranking unavailable: %s", e)
-
-    # Post-processing
-    deduped = deduplicate_results(fused)
-    diversified = mmr_diversify(deduped, limit=top_k)
-
     use_color = color == "always" or (color == "auto" and sys.stdout.isatty())
 
     if json_output:
-        output = [_result_to_dict(r) for r in diversified]
+        output = [_result_to_dict(r) for r in results]
         click.echo(json_mod.dumps(output, indent=2))
     else:
-        for i, r in enumerate(diversified):
+        for i, r in enumerate(results):
             if i > 0:
                 click.echo("")
             click.echo(_format_result(r, context=context_lines, query=query, color=use_color))

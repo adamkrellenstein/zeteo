@@ -87,19 +87,15 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
 @click.option("--mode", default="bm25", type=click.Choice(["bm25", "hybrid", "full"]))
 @click.option("-k", "--top-k", default=10)
 @click.option("--candidates", default=200)
+@click.option("--no-ensure-embeddings", is_flag=True, help="Disable embedding backfill during eval (hybrid/full).")
 @click.option("--min-recall", default=0.0, type=float, help="Exit with code 1 if avg Recall@k < this.")
 @click.option("--save", "save_path", default=None, type=click.Path(), help="Save per-query results to JSON.")
 @click.option("--compare", "compare_path", default=None, type=click.Path(exists=True), help="Compare against a previous results file.")
 @click.option("--verbose", is_flag=True)
-def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, compare_path, verbose):
+def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, min_recall, save_path, compare_path, verbose):
     """Run evaluation harness against the gold set."""
     from zeteo.index import IndexManager
-    from zeteo.search import (
-        search_bm25,
-        search_dense,
-        reciprocal_rank_fusion,
-        deduplicate_results,
-    )
+    from zeteo.pipeline import SearchConfig, run_search
 
     corpus = Path(corpus_path).resolve()
     mgr = IndexManager(corpus)
@@ -125,6 +121,28 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
     if "micro" not in set(mgr.db.list_scales()):
         click.echo("Index format is outdated (missing micro chunks). Run `zeteo rebuild` first.", err=True)
         sys.exit(1)
+
+    # Ensure folded column is populated (one-time).
+    try:
+        from zeteo.search import populate_fts_folded_missing
+
+        folded = populate_fts_folded_missing(mgr.db)
+        if folded and verbose:
+            click.echo(f"Backfilled folded FTS for {folded} chunks.")
+    except Exception:
+        pass
+
+    # Optionally backfill missing embeddings up-front for hybrid/full.
+    if mode in ("hybrid", "full") and not no_ensure_embeddings:
+        try:
+            from zeteo.embed import embed_missing_chunks
+
+            embedded = embed_missing_chunks(mgr.db, scales=("micro",))
+            if embedded and verbose:
+                click.echo(f"Embedded {embedded} micro chunks (backfill).")
+        except Exception as e:
+            if verbose:
+                click.echo(f"Embedding backfill unavailable: {e}", err=True)
 
     # Load gold set
     gold_path = Path(gold)
@@ -163,38 +181,13 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
     all_ndcg = []
     per_tag: dict[str, dict[str, list[float]]] = {}
     per_query_results = {}
+    timing_totals: list[float] = []
 
     for entry in applicable:
         query = entry["query"]
         expected = [tuple(r) for r in entry["expect_lines"]]
         tags = entry.get("tags", [])
         entry_file = entry.get("file", "")
-
-        # Run search based on mode
-        ranked_lists = []
-
-        if mode in ("bm25", "hybrid", "full"):
-            for scale in retrieval_scales:
-                bm25_results = search_bm25(
-                    mgr.db, query, strategies=["folded"], limit=candidates, scale=scale
-                )
-                if bm25_results:
-                    ranked_lists.append(bm25_results)
-
-        if mode in ("hybrid", "full"):
-            try:
-                from zeteo.embed import get_query_embedding
-
-                q_emb = get_query_embedding(query)
-                for scale in retrieval_scales:
-                    dense_results = search_dense(
-                        mgr.db, q_emb, limit=candidates, scale=scale
-                    )
-                    if dense_results:
-                        ranked_lists.append(dense_results)
-            except Exception as e:
-                if verbose:
-                    click.echo(f"  Dense unavailable: {e}", err=True)
 
         def _to_dicts(result_list):
             dicts = []
@@ -206,27 +199,22 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
                 dicts = [d for d in dicts if d["file"] == entry_file]
             return dicts
 
-        if not ranked_lists:
-            results_dicts = []
-        elif len(ranked_lists) > 1:
-            fused = reciprocal_rank_fusion(*ranked_lists)
-            fused = deduplicate_results(fused)
-            results_dicts = _to_dicts(fused)
-        else:
-            fused = deduplicate_results(ranked_lists[0])
-            results_dicts = _to_dicts(fused)
-
-        # Full mode: LI reranking
-        if mode == "full" and ranked_lists:
-            try:
-                from zeteo.rerank import rerank_late_interaction
-
-                all_fused = reciprocal_rank_fusion(*ranked_lists) if len(ranked_lists) > 1 else ranked_lists[0]
-                reranked = rerank_late_interaction(all_fused[:candidates], query, mgr.db)
-                results_dicts = _to_dicts(reranked)
-            except Exception as e:
-                if verbose:
-                    click.echo(f"  LI unavailable: {e}", err=True)
+        config = SearchConfig(
+            strategies=("folded",),
+            retrieval_scales=retrieval_scales,
+            base_candidates=candidates,
+            use_bm25=True,
+            use_dense=mode in ("hybrid", "full"),
+            use_li=mode == "full",
+            ensure_folded=False,
+            ensure_embeddings=not no_ensure_embeddings,
+            dedup=True,
+            diversify=False,
+            limit=None,
+        )
+        results, info = run_search(mgr.db, query, config)
+        results_dicts = _to_dicts(results)
+        timing_totals.append(float(info.timings_sec.get("total", 0.0)))
 
         r_at_k = recall_at_k(expected, results_dicts, top_k)
         mrr_val = mrr(expected, results_dicts)
@@ -245,6 +233,11 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
         entry_id = entry["id"]
         per_query_results[entry_id] = {
             "recall": r_at_k, "mrr": mrr_val, "ndcg": ndcg_val,
+            "candidate_limit": info.candidate_limit,
+            "timings_sec": info.timings_sec,
+            "counts": info.counts,
+            "backfills": info.backfills,
+            "errors": info.errors,
         }
 
         if verbose:
@@ -268,6 +261,12 @@ def main(corpus_path, gold, mode, top_k, candidates, min_recall, save_path, comp
     click.echo(f"  Recall@{top_k}: {avg_recall:.3f}")
     click.echo(f"  MRR:           {avg_mrr:.3f}")
     click.echo(f"  nDCG@{top_k}:  {avg_ndcg:.3f}")
+    if timing_totals:
+        timing_totals_sorted = sorted(timing_totals)
+        p50 = timing_totals_sorted[int(0.50 * (len(timing_totals_sorted) - 1))]
+        p95 = timing_totals_sorted[int(0.95 * (len(timing_totals_sorted) - 1))]
+        avg_t = sum(timing_totals_sorted) / len(timing_totals_sorted)
+        click.echo(f"  Query time:    avg={avg_t:.3f}s  p50={p50:.3f}s  p95={p95:.3f}s")
 
     if per_tag:
         click.echo(f"\nPer-tag metrics:")
