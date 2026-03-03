@@ -99,6 +99,8 @@ uv run python eval/harness.py /path/to/corpus --mode full           # full pipel
 
 Gold set is in `eval/gold.jsonl`. Metrics: Recall@k, MRR, nDCG.
 
+Roadmap for scaling eval coverage (multilingual + performance): `eval/HARNESS_EXPANSION_PLAN.md`.
+
 ## Development
 
 ```bash
