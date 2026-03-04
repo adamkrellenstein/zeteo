@@ -25,5 +25,13 @@
       "micro_target": 64,
       "micro_overlap": 16
     }
+  },
+  {
+    "name": "minilm",
+    "mode": "hybrid",
+    "dense_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "chunker": "hybrid_atomic",
+    "candidates": 200,
+    "top_k": 10
   }
 ]

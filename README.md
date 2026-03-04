@@ -160,6 +160,13 @@ uv run python eval/inspect_gold.py /path/to/corpus witt-saint-paul --profile bge
 uv run python eval/harness.py /path/to/corpus --gold eval/gold_reference_works.jsonl  # extra multilingual + local basenames
 ```
 
+If your “corpus” is an EPUB/MOBI collection, convert to plaintext first:
+
+```bash
+uv run python eval/ebook_to_txt.py book.epub book.txt
+uv run python eval/ebook_to_txt.py book.mobi book.txt  # best-effort; prefers ebook-convert/pandoc if installed
+```
+
 Gold set is in `eval/gold.jsonl`. Metrics: Recall@k, MRR, nDCG.
 
 Roadmap for scaling eval coverage (multilingual + performance): `eval/HARNESS_EXPANSION_PLAN.md`.
