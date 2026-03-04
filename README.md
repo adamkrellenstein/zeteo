@@ -157,6 +157,7 @@ uv run python eval/harness.py /path/to/corpus --mode full           # full pipel
 uv run python eval/harness.py /path/to/corpus --mode hybrid --timings  # per-stage timing breakdown
 uv run python eval/sweep.py /path/to/corpus --profiles eval/profiles.json  # compare multiple profiles
 uv run python eval/inspect_gold.py /path/to/corpus witt-saint-paul --profile bge-m3  # qualitative inspection
+uv run python eval/harness.py /path/to/corpus --gold eval/gold_reference_works.jsonl  # extra multilingual + local basenames
 ```
 
 Gold set is in `eval/gold.jsonl`. Metrics: Recall@k, MRR, nDCG.
