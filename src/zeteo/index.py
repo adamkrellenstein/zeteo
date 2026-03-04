@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -37,10 +38,12 @@ class IndexManager:
         target: Path,
         index_dir: Path | None = None,
         chunking_config: ChunkingConfig | None = None,
+        chunker: str = "hybrid_atomic",
     ) -> None:
         self.target = target.resolve()
         self.index_dir = index_dir or index_dir_for(self.target)
         self.config = chunking_config or ChunkingConfig()
+        self.chunker = chunker
         self.db = ZeteoDB(self.index_dir / "index.sqlite")
 
     def initialize(self) -> None:
@@ -50,17 +53,27 @@ class IndexManager:
         self._write_manifest()
 
     def _write_manifest(self) -> None:
+        dense_model = os.environ.get("ZETEO_DENSE_MODEL", "BAAI/bge-m3").strip() or "BAAI/bge-m3"
         manifest = {
             "version": SCHEMA_VERSION,
             "tool_version": __version__,
             "target": str(self.target),
+            "embedding": {
+                "dense_model": dense_model,
+            },
             "chunking": {
+                "chunker": self.chunker,
                 "micro_target": self.config.micro_target,
                 "micro_overlap": self.config.micro_overlap,
                 "fine_target": self.config.fine_target,
+                "fine_min": self.config.fine_min,
+                "fine_max": self.config.fine_max,
                 "fine_overlap": self.config.fine_overlap,
                 "coarse_target": self.config.coarse_target,
+                "coarse_min": self.config.coarse_min,
+                "coarse_max": self.config.coarse_max,
                 "coarse_overlap": self.config.coarse_overlap,
+                "chars_per_token": self.config.chars_per_token,
             },
             "created_at": time.time(),
         }
@@ -137,7 +150,11 @@ class IndexManager:
         self.db.delete_chunks_for_file(file_id)
 
         # Chunk
-        micro_chunks, fine_chunks, coarse_chunks = chunk_file_multiscale(normalized, self.config)
+        micro_chunks, fine_chunks, coarse_chunks = chunk_file_multiscale(
+            normalized,
+            self.config,
+            chunker=self.chunker,
+        )
 
         # Store chunks
         all_chunks = micro_chunks + fine_chunks + coarse_chunks

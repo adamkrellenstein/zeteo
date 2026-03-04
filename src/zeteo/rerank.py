@@ -108,6 +108,7 @@ def rerank_late_interaction(
     query: str,
     db: ZeteoDB,
     use_idf: bool = True,
+    context_max_tokens: int = 512,
 ) -> list[SearchResult]:
     """Rerank candidates using ColBERT-style late interaction.
 
@@ -158,7 +159,7 @@ def rerank_late_interaction(
 
     # Score each candidate
     for result in candidates:
-        context = _get_coarse_context(result, db)
+        context = _get_coarse_context(result, db, max_tokens=context_max_tokens)
         doc_vecs_list = get_colbert_vecs([context])
         if doc_vecs_list:
             doc_vecs = doc_vecs_list[0]

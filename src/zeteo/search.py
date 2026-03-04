@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -86,6 +87,40 @@ def search_bm25(
         hits = db.search_bm25(expanded_query, column=column, limit=limit, scale=scale)
         _add_hits(hits)
 
+    # If BM25 found nothing, retry with a conservative prefix query (FTS5 '*').
+    # This helps with inflected/compound forms (e.g. Sprachspiel -> Sprachspiele)
+    # without enabling broad wildcard behavior for short/common words.
+    if not seen:
+        tokens = re.findall(r"\w+", query, flags=re.UNICODE)
+        if any(len(t) >= 6 for t in tokens):
+            for strategy, expanded_query in expanded.items():
+                column = "folded" if strategy == "folded" else "raw"
+                hits = db.search_bm25(
+                    expanded_query,
+                    column=column,
+                    limit=limit,
+                    scale=scale,
+                    prefix=True,
+                )
+                _add_hits(hits)
+
+    # If BM25 still found nothing, relax the query to OR semantics.
+    #
+    # Motivation: users often type extra context words that don't literally appear
+    # in the corpus (e.g. "Saint Paul" when the text says "Paul's Epistles").
+    # Returning "no results" is worse than returning strong single-term matches.
+    if not seen:
+        for strategy, expanded_query in expanded.items():
+            column = "folded" if strategy == "folded" else "raw"
+            hits = db.search_bm25(
+                expanded_query,
+                column=column,
+                limit=limit,
+                scale=scale,
+                operator="OR",
+            )
+            _add_hits(hits)
+
     # Sort by score (FTS5 bm25 is negative, more negative = better match)
     results = sorted(seen.values(), key=lambda r: r.bm25_score)
     return results[:limit]
@@ -110,27 +145,53 @@ def search_dense(
     query_norm = query_embedding / (np.linalg.norm(query_embedding) + 1e-8)
     scores = embeddings @ query_norm
 
-    # Get top-k indices
-    top_indices = np.argsort(scores)[::-1][:limit]
+    def _len_factor(tok: int, pivot: int = 16) -> float:
+        """Downweight extremely short chunks (which often score spuriously high).
 
-    results = []
+        The embedding model is quite good cross-lingually, but very short/generic
+        chunks like "I", "PREFACE", or "Page 2" can dominate the top-k purely by
+        vector-space accidents. This gently penalizes those without harming
+        sentence-length quotes.
+        """
+        if tok <= 0:
+            return 0.0
+        if tok >= pivot:
+            return 1.0
+        return (tok / pivot) ** 0.5
+
+    # Overfetch, apply a short-chunk penalty, then rerank.
+    cand_k = min(len(chunk_ids), max(limit * 20, 200))
+    top_indices = np.argsort(scores)[::-1][:cand_k]
+
+    scored: list[tuple[float, int, dict]] = []  # (adjusted_score, idx, chunk_row)
     for idx in top_indices:
         chunk_id = chunk_ids[idx]
         chunk = db.get_chunk_by_id(chunk_id)
         if chunk is None:
             continue
+        tok = int(chunk.get("token_count") or 0)
+        adj = float(scores[idx]) * _len_factor(tok)
+        scored.append((adj, idx, chunk))
+
+    scored.sort(key=lambda t: t[0], reverse=True)
+    keep = scored[:limit]
+
+    results: list[SearchResult] = []
+    for _adj, idx, chunk in keep:
         file_rec = db.get_file_by_id(chunk["file_id"])
-        results.append(SearchResult(
-            chunk_id=chunk_id,
-            file_path=file_rec.path if file_rec else "",
-            start_line=chunk["start_line"],
-            end_line=chunk["end_line"],
-            text=chunk["text"],
-            scale=chunk["scale"],
-            coarse_group_id=chunk["coarse_group_id"],
-            dense_score=float(scores[idx]),
-            final_score=float(scores[idx]),
-        ))
+        results.append(
+            SearchResult(
+                chunk_id=chunk["chunk_id"],
+                file_path=file_rec.path if file_rec else "",
+                start_line=chunk["start_line"],
+                end_line=chunk["end_line"],
+                text=chunk["text"],
+                scale=chunk["scale"],
+                coarse_group_id=chunk["coarse_group_id"],
+                dense_score=float(scores[idx]),
+                final_score=float(scores[idx]),
+            )
+        )
 
     return results
 

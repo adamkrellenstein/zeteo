@@ -8,6 +8,8 @@ import pytest
 from zeteo.db import ZeteoDB
 from zeteo.search import (
     SearchResult,
+    search_bm25,
+    populate_fts_folded,
     populate_fts_folded_missing,
     reciprocal_rank_fusion,
 )
@@ -68,6 +70,27 @@ def test_populate_fts_folded_missing_only_updates_blanks(tmp_path):
     assert updated_again == 0
     db.close()
 
+def test_bm25_relaxes_to_or_when_and_empty(tmp_path):
+    db = ZeteoDB(tmp_path / "test.sqlite")
+    db.initialize()
+
+    file_id = db.upsert_file("/test.txt", "sha", 100, 0, "utf-8", 1)
+    from zeteo.chunker import Chunk
+
+    chunks = [
+        Chunk(text="Paul's Epistles", start_line=1, end_line=1, scale="micro", token_count=3),
+        Chunk(text="a saint speaks", start_line=2, end_line=2, scale="micro", token_count=3),
+    ]
+    db.insert_chunks(chunks, file_id)
+    populate_fts_folded(db)
+
+    # No chunk contains both "saint" and "paul", so strict AND yields no results.
+    # zeteo should relax to OR so the user still gets plausible matches.
+    hits = search_bm25(db, "Saint Paul", strategies=["folded"], limit=10, scale="micro")
+    assert hits
+    assert any("Paul" in h.text for h in hits)
+    db.close()
+
 
 def test_embed_missing_chunks_respects_scales(tmp_path, monkeypatch):
     try:
@@ -107,4 +130,3 @@ def test_embed_missing_chunks_respects_scales(tmp_path, monkeypatch):
     assert micro_emb == 2
     assert fine_emb == 0
     db.close()
-

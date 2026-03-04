@@ -28,7 +28,8 @@ In plain terms, zeteo combines two styles of search:
 
 - `balanced` (default)
   - BM25 + dense retrieval.
-  - Late interaction disabled.
+  - Late interaction disabled by default, but a small **multilingual fallback**
+    rerank may run when BM25 finds no matches for a short query.
   - Base candidate pool: 200.
   - Best default for mixed exact + semantic lookup.
   - Enables multilingual semantic matching.
@@ -62,7 +63,7 @@ having an “accuracy escape hatch” (`deep`) for trickier queries.
 
 zeteo indexes multiple chunk scales:
 
-- `micro` (target ~96 tokens): primary retrieval unit.
+- `micro` (target ~96 tokens): primary retrieval unit (usually a paragraph / numbered proposition).
 - `fine` (target ~512 tokens): broader context windows.
 - `coarse` (target ~2048 tokens): grouping and rerank context.
 
@@ -76,6 +77,13 @@ Citation integrity:
 - Search output line numbers are derived from original file coordinates.
 - Output rendering uses the same newline semantics as indexing, so displayed line numbers align with file tools like `rg`.
 
+Chunking in practice:
+
+- The default chunker is **structural-first**: it tries to respect paragraph/section boundaries
+  so semantic embeddings don’t get diluted by unrelated text.
+- When a segment is extremely large (OCR weirdness, no blank lines), it falls back to overlapping
+  sliding windows so chunks stay bounded.
+
 ## 5) Query Handling Decisions
 
 - Stop-word stripping is conservative.
@@ -84,6 +92,11 @@ Citation integrity:
 - Query expansion currently supports folded forms (`--expand folded`) for better matching across diacritics and related orthography.
   - Folded forms remove accents/diacritics and normalize common variants (ligatures, `ß`).
   - A separate `--expand translit` strategy provides Greek → Latin transliteration for BM25.
+- If BM25 returns no hits, zeteo also retries with a conservative **prefix** query (SQLite FTS5 `*`)
+  to handle inflected forms (for example `Sprachspiel` → `Sprachspiele`).
+- If BM25 still returns no hits, zeteo relaxes from “all terms must match” to **OR**
+  semantics so users don’t get “no results” just because they added an extra context word
+  (for example `Saint Paul` can still match `Paul's Epistles`).
 
 ## 6) Storage and Index Lifecycle
 

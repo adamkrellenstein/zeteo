@@ -1,0 +1,90 @@
+[
+  {
+    "name": "bge-a96",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "adaptive",
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 96,
+      "micro_overlap": 24
+    }
+  },
+  {
+    "name": "bge-h96",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid",
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 96,
+      "micro_overlap": 24
+    }
+  },
+  {
+    "name": "bge-h96-mf",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid",
+    "bm25_scales": ["micro"],
+    "dense_scales": ["micro", "fine"],
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 96,
+      "micro_overlap": 24
+    }
+  },
+  {
+    "name": "bge-ha96",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid_atomic",
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 96,
+      "micro_overlap": 24
+    }
+  },
+  {
+    "name": "bge-h96-mfc",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid",
+    "bm25_scales": ["micro"],
+    "dense_scales": ["micro", "fine", "coarse"],
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 96,
+      "micro_overlap": 24
+    }
+  },
+  {
+    "name": "bge-hl96",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid_lines",
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 96,
+      "micro_overlap": 24
+    }
+  },
+  {
+    "name": "bge-h64",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid",
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 64,
+      "micro_overlap": 16
+    }
+  }
+]

@@ -43,7 +43,8 @@ def mode_defaults(mode: str) -> tuple[bool, bool, bool, int]:
 @dataclass(frozen=True)
 class SearchConfig:
     strategies: Sequence[str] = ("folded",)
-    retrieval_scales: Sequence[str] = ("micro",)
+    bm25_scales: Sequence[str] = ("micro",)
+    dense_scales: Sequence[str] = ("micro",)
 
     base_candidates: int = 200
     short_query_terms: int = 4
@@ -52,6 +53,13 @@ class SearchConfig:
     use_bm25: bool = True
     use_dense: bool = True
     use_li: bool = False
+
+    # Lightweight multilingual helper: when BM25 finds nothing (often because the
+    # query language doesn't match the corpus language), rerank a small number of
+    # dense candidates with the slow LI scorer.
+    li_fallback: bool = False
+    li_fallback_candidates: int = 30
+    li_fallback_max_tokens: int = 256
 
     ensure_folded: bool = False
     ensure_embeddings: bool = True
@@ -87,7 +95,8 @@ def run_search(db: ZeteoDB, query: str, config: SearchConfig) -> tuple[list[Sear
     info = SearchRunInfo(candidate_limit=cand_limit)
 
     strategies = [s for s in config.strategies if s]
-    retrieval_scales = tuple(config.retrieval_scales)
+    bm25_scales = tuple(config.bm25_scales)
+    dense_scales = tuple(config.dense_scales)
 
     if config.ensure_folded and "folded" in strategies:
         t0 = time.perf_counter()
@@ -102,7 +111,7 @@ def run_search(db: ZeteoDB, query: str, config: SearchConfig) -> tuple[list[Sear
     if config.use_bm25:
         t0 = time.perf_counter()
         bm25_total = 0
-        for scale in retrieval_scales:
+        for scale in bm25_scales:
             hits = search_bm25(db, query, strategies=strategies, limit=cand_limit, scale=scale)
             if hits:
                 ranked_lists.append(hits)
@@ -124,7 +133,7 @@ def run_search(db: ZeteoDB, query: str, config: SearchConfig) -> tuple[list[Sear
             t0 = time.perf_counter()
             dense_total = 0
             embedded_total = 0
-            for scale in retrieval_scales:
+            for scale in dense_scales:
                 hits = search_dense(db, q_emb, limit=cand_limit, scale=scale)
                 if not hits and config.ensure_embeddings:
                     embedded = embed_missing_chunks(db, scales=(scale,))
@@ -169,13 +178,32 @@ def run_search(db: ZeteoDB, query: str, config: SearchConfig) -> tuple[list[Sear
 
     info.counts["fused"] = len(fused)
 
-    # Late interaction reranking
-    if config.use_li and fused:
+    # Late interaction reranking (explicit or fallback)
+    terms = re.findall(r"\w+", query, flags=re.UNICODE)
+    is_short_query = len(terms) <= int(config.short_query_terms)
+    li_fallback = (
+        (not config.use_li)
+        and config.li_fallback
+        and bool(fused)
+        and bool(config.use_dense)
+        and is_short_query
+        and info.counts.get("bm25_hits", 0) == 0
+    )
+    if (config.use_li or li_fallback) and fused:
         try:
             from zeteo.rerank import rerank_late_interaction
 
             t0 = time.perf_counter()
-            fused = rerank_late_interaction(fused[:cand_limit], query, db)
+            if li_fallback:
+                n = max(1, min(int(config.li_fallback_candidates), cand_limit, len(fused)))
+                fused = rerank_late_interaction(
+                    fused[:n],
+                    query,
+                    db,
+                    context_max_tokens=int(config.li_fallback_max_tokens),
+                ) + fused[n:]
+            else:
+                fused = rerank_late_interaction(fused[:cand_limit], query, db) + fused[cand_limit:]
             info.timings_sec["rerank_li"] = time.perf_counter() - t0
         except (ImportError, Exception) as e:
             info.errors["li"] = str(e)
@@ -199,4 +227,3 @@ def run_search(db: ZeteoDB, query: str, config: SearchConfig) -> tuple[list[Sear
     info.counts["final"] = len(fused)
     info.timings_sec["total"] = time.perf_counter() - t_total0
     return fused, info
-

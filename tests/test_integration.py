@@ -171,8 +171,9 @@ class TestEvalMetrics:
 
     def test_is_hit_insufficient_overlap(self):
         from eval.harness import _is_hit
-        # Result covers 10-11, expected 10-20 (2/11 = 18% < 30%)
-        assert _is_hit(10, 11, 10, 20) is False
+        # Partial overlap that covers <30% of the smaller range should miss.
+        # r=10-20 (11 lines), exp=18-28 (11 lines), overlap=3/11=27%.
+        assert _is_hit(10, 20, 18, 28) is False
 
     def test_is_hit_no_overlap(self):
         from eval.harness import _is_hit
@@ -188,8 +189,8 @@ class TestEvalMetrics:
         from eval.harness import recall_at_k
         expected = [(10, 20)]
         results = [
-            {"start_line": 10, "end_line": 11},  # only 2/11 overlap -> miss
-            {"start_line": 12, "end_line": 22},   # 9/11 overlap -> hit
+            {"start_line": 20, "end_line": 30},  # 1/11 overlap -> miss
+            {"start_line": 12, "end_line": 22},  # 9/11 overlap -> hit
         ]
         assert recall_at_k(expected, results, k=2) == 1.0
         assert recall_at_k(expected, results, k=1) == 0.0  # first result is a miss

@@ -1,9 +1,14 @@
-"""Dense and ColBERT embedding generation using BGE-M3 via sentence-transformers."""
+"""Dense (semantic) and token-level (LI/ColBERT-style) embedding helpers.
+
+By default this uses BGE-M3 via sentence-transformers, but the dense model can be
+overridden with `ZETEO_DENSE_MODEL` for evaluation and experiments.
+"""
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Sequence
 import sys
 
@@ -15,25 +20,82 @@ from zeteo.db import ZeteoDB
 
 log = logging.getLogger(__name__)
 
-_model: SentenceTransformer | None = None
+_DEFAULT_DENSE_MODEL = "BAAI/bge-m3"
+_models: dict[str, SentenceTransformer] = {}
+
+# Common plaintext noise patterns that harm semantic embeddings.
+_PAGE_MARKER_RE = re.compile(
+    r"^\s*Page(?:\s+Break)?\s+[0-9ivxlcdm]+(?:\s+Page(?:\s+Break)?\s+[0-9ivxlcdm]+)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_for_embedding(text: str) -> str:
+    """Remove boilerplate lines that are semantically meaningless.
+
+    We keep line numbers for citation, but strip these from the *embedding text*
+    so dense retrieval isn't distracted by repeated page markers.
+    """
+    kept: list[str] = []
+    for line in text.split("\n"):
+        if _PAGE_MARKER_RE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def dense_model_id() -> str:
+    """Return the dense embedding model id.
+
+    Override with `ZETEO_DENSE_MODEL` (primarily for eval sweeps).
+    """
+    mid = os.environ.get("ZETEO_DENSE_MODEL", _DEFAULT_DENSE_MODEL).strip()
+    return mid or _DEFAULT_DENSE_MODEL
+
+
+def dense_max_seq_length() -> int | None:
+    """Optional override for the model's max_seq_length (`ZETEO_DENSE_MAX_SEQ_LEN`)."""
+    raw = os.environ.get("ZETEO_DENSE_MAX_SEQ_LEN")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 def _get_model() -> SentenceTransformer:
-    """Lazy-load BGE-M3 (singleton)."""
-    global _model
-    if _model is None:
-        import sys
+    """Lazy-load and cache the configured dense model."""
+    model_id = dense_model_id()
+    model = _models.get(model_id)
+    if model is not None:
+        return model
 
-        log.info("Loading BGE-M3 model...")
-        # Suppress progress bars during model load unless verbose
-        quiet = not log.isEnabledFor(logging.DEBUG)
-        if quiet:
-            os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
-            logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
-        _model = SentenceTransformer("BAAI/bge-m3")
-        _model.max_seq_length = 512
-        log.info("BGE-M3 loaded (dim=%d, max_seq=%d).", _model.get_sentence_embedding_dimension(), _model.max_seq_length)
-    return _model
+    log.info("Loading dense model: %s", model_id)
+    # Suppress progress bars during model load unless verbose.
+    quiet = not log.isEnabledFor(logging.DEBUG)
+    if quiet:
+        os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+        logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
+
+    model = SentenceTransformer(model_id)
+
+    # Use a sensible max length for BGE-M3; allow overrides for experiments.
+    max_len = dense_max_seq_length()
+    if max_len is None and model_id == _DEFAULT_DENSE_MODEL:
+        max_len = 512
+    if max_len is not None:
+        model.max_seq_length = max_len
+
+    _models[model_id] = model
+    log.info(
+        "Dense model loaded (id=%s, dim=%d, max_seq=%d).",
+        model_id,
+        model.get_sentence_embedding_dimension(),
+        model.max_seq_length,
+    )
+    return model
 
 
 def get_query_embedding(query: str) -> np.ndarray:
@@ -110,7 +172,11 @@ def embed_missing_chunks(
         if not rows:
             break
         chunk_ids = [r["chunk_id"] for r in rows]
-        texts = [r["text"] for r in rows]
+        texts = []
+        for r in rows:
+            raw = r["text"]
+            cleaned = clean_for_embedding(raw)
+            texts.append(cleaned if cleaned else raw)
         embeddings = embed_texts(texts, batch_size=batch_size)
         db.store_embeddings_batch(chunk_ids, embeddings)
         total += len(chunk_ids)

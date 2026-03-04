@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json as json_mod
 import logging
+import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -69,60 +69,90 @@ def _setup_logging(verbose: bool = False) -> None:
     level = logging.DEBUG if verbose else logging.WARNING
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
 
-
-def _has_micro_scale(mgr: "IndexManager") -> bool:
-    return "micro" in set(mgr.db.list_scales())
-
-
-def _has_legacy_uncompressed_db(mgr: "IndexManager") -> bool:
-    db_path = mgr.db.db_path
-    zst_path = db_path.with_suffix(".sqlite.zst")
-    return db_path.exists() and not zst_path.exists()
-
-
-def _has_legacy_fts_schema(mgr: "IndexManager") -> bool:
-    """Detect older FTS schemas that used an external content table."""
-    try:
-        conn = mgr.db.connect()
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
-        ).fetchone()
-        if not row or not row["sql"]:
-            return False
-        sql = str(row["sql"])
-        return (
-            "content='chunks'" in sql
-            or 'content="chunks"' in sql
-            or "content=chunks" in sql
-        )
-    except Exception:
-        return False
-
-
-def _has_outdated_manifest(mgr: "IndexManager") -> bool:
-    """Return True if the index manifest version doesn't match this build."""
-    try:
-        from zeteo.db import SCHEMA_VERSION
-
-        manifest_path = mgr.index_dir / "manifest.json"
-        if not manifest_path.exists():
-            return True
-        data = json_mod.loads(manifest_path.read_text())
-        return int(data.get("version", -1)) != int(SCHEMA_VERSION)
-    except Exception:
-        return True
-
-
-def _candidate_budget(query: str, base: int) -> int:
-    from zeteo.pipeline import candidate_budget
-
-    return candidate_budget(query, base)
-
-
 def _mode_defaults(mode: str) -> tuple[bool, bool, bool, int]:
     from zeteo.pipeline import mode_defaults
 
     return mode_defaults(mode)
+
+
+def _ensure_index_cli(
+    target: Path,
+    *,
+    idx_dir: Path | None,
+    embeddings: bool,
+    embed_scales: tuple[str, ...],
+    verbose: bool,
+) -> "IndexManager":
+    """Open/build/rebuild/update an index for CLI commands."""
+    from zeteo.chunker import ChunkingConfig
+    from zeteo.index import IndexManager
+    from zeteo.indexing import expected_dense_model_id, index_issue, ensure_index
+
+    chunker = "hybrid_atomic"
+    chunking_cfg = ChunkingConfig()
+
+    def reporter(msg: str, err: bool = False) -> None:
+        if err or verbose:
+            click.echo(msg, err=err)
+
+    # Show a progress bar only when we expect to ingest/update files.
+    needs_progress = False
+    try:
+        probe = IndexManager(
+            target,
+            index_dir=idx_dir,
+            chunking_config=chunking_cfg,
+            chunker=chunker,
+        )
+        dense_mid = expected_dense_model_id() if embeddings else None
+        issue = index_issue(
+            probe,
+            dense_model_id=dense_mid,
+            chunking_config=chunking_cfg,
+            chunker=chunker,
+            require_micro=True,
+        )
+        needs_progress = bool(issue) or (probe.index_dir.exists() and probe.is_stale())
+        probe.db.close()
+    except Exception:
+        needs_progress = True
+
+    progress_callback = None
+    pbar = None
+    if needs_progress:
+        try:
+            from tqdm import tqdm
+
+            pbar = tqdm(desc="Ingesting", unit="file", disable=not sys.stderr.isatty())
+
+            def progress(i: int, total: int, name: str) -> None:
+                if pbar is None:
+                    return
+                pbar.total = total
+                pbar.update(1)
+                pbar.set_postfix_str(name[:40])
+
+            progress_callback = progress
+        except Exception:
+            progress_callback = lambda *_args, **_kwargs: None  # noqa: E731
+
+    try:
+        mgr = ensure_index(
+            target,
+            index_dir=idx_dir,
+            chunking_config=chunking_cfg,
+            chunker=chunker,
+            embeddings=embeddings,
+            embed_scales=embed_scales if embeddings else ("micro",),
+            require_micro=True,
+            allow_incremental=True,
+            reporter=reporter,
+            progress_callback=progress_callback,
+        )
+        return mgr
+    finally:
+        if pbar is not None:
+            pbar.close()
 
 
 def _get_context_lines(
@@ -373,76 +403,40 @@ def main():
 def search(query, path, top_k, context_lines, json_output, mode, candidates, strategies, no_bm25, no_dense, no_li, color, index_dir, verbose):
     """Search indexed files for a query."""
     _setup_logging(verbose)
-    from zeteo.index import IndexManager
-    from zeteo.search import populate_fts_folded_missing
 
     strategy_list = [s.strip() for s in strategies.split(",") if s.strip()]
+    user_no_li = bool(no_li)
     mode_no_bm25, mode_no_dense, mode_no_li, mode_candidates = _mode_defaults(mode)
     no_bm25 = no_bm25 or mode_no_bm25
     no_dense = no_dense or mode_no_dense
     no_li = no_li or mode_no_li
     base_candidates = candidates if candidates is not None else mode_candidates
-    retrieval_scales = ("micro",)
+    bm25_scales = ("micro",)
+    # For harder semantic queries, larger context windows can help dense retrieval.
+    # Deep mode is already slower, so it can afford to search an extra scale.
+    dense_scales = ("micro", "fine") if mode == "deep" else ("micro",)
 
     target = Path(path).resolve()
     idx_dir = Path(index_dir) if index_dir else None
-    mgr = IndexManager(target, index_dir=idx_dir)
-
-    if not mgr.index_dir.exists():
-        click.echo("No index found. Building index...", err=True)
-        _do_index(mgr, embeddings=not no_dense)
-    elif _has_outdated_manifest(mgr):
-        click.echo("Index format is outdated (version mismatch). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
-        _do_index(mgr, embeddings=not no_dense)
-    elif _has_legacy_uncompressed_db(mgr):
-        click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
-        _do_index(mgr, embeddings=not no_dense)
-    elif _has_legacy_fts_schema(mgr):
-        click.echo("Index format is outdated (legacy FTS schema). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
-        _do_index(mgr, embeddings=not no_dense)
-    elif not _has_micro_scale(mgr):
-        click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
-        mgr.db.close()
-        shutil.rmtree(mgr.index_dir, ignore_errors=True)
-        mgr = IndexManager(target, index_dir=idx_dir)
-        _do_index(mgr, embeddings=not no_dense)
-    elif mgr.is_stale():
-        click.echo("Index is stale. Updating...", err=True)
-        mgr.ingest_incremental(
-            progress_callback=lambda i, t, n: click.echo(f"  [{i+1}/{t}] {n}", err=True)
-        )
-        # New chunks start with folded='' and embedding=NULL. Backfill both.
-        folded = populate_fts_folded_missing(mgr.db)
-        if folded:
-            click.echo(f"  Folded: +{folded} chunks", err=True)
-        if not no_dense:
-            try:
-                from zeteo.embed import embed_missing_chunks
-
-                embedded = embed_missing_chunks(mgr.db, scales=retrieval_scales)
-                if embedded:
-                    click.echo(f"  Embedded: +{embedded} chunks", err=True)
-            except (ImportError, Exception) as e:
-                log.debug("Embedding backfill unavailable: %s", e)
+    mgr = _ensure_index_cli(
+        target,
+        idx_dir=idx_dir,
+        embeddings=not no_dense,
+        embed_scales=dense_scales,
+        verbose=verbose,
+    )
 
     from zeteo.pipeline import SearchConfig, run_search
 
     config = SearchConfig(
         strategies=strategy_list,
-        retrieval_scales=retrieval_scales,
+        bm25_scales=bm25_scales,
+        dense_scales=dense_scales,
         base_candidates=base_candidates,
         use_bm25=not no_bm25,
         use_dense=not no_dense,
         use_li=not no_li,
+        li_fallback=(not user_no_li),
         ensure_folded=True,
         ensure_embeddings=True,
         dedup=True,
@@ -503,81 +497,23 @@ def search(query, path, top_k, context_lines, json_output, mode, candidates, str
 def index(path, index_dir, verbose):
     """Build or update the index for a path."""
     _setup_logging(verbose)
-    from zeteo.index import IndexManager
-
     target = Path(path).resolve()
     idx_dir = Path(index_dir) if index_dir else None
-    mgr = IndexManager(target, index_dir=idx_dir)
-    if mgr.index_dir.exists():
-        if _has_outdated_manifest(mgr):
-            click.echo("Index format is outdated (version mismatch). Rebuilding...", err=True)
-            mgr.db.close()
-            shutil.rmtree(mgr.index_dir, ignore_errors=True)
-            mgr = IndexManager(target, index_dir=idx_dir)
-        if _has_legacy_uncompressed_db(mgr):
-            click.echo("Index format is outdated (legacy uncompressed DB). Rebuilding...", err=True)
-            mgr.db.close()
-            shutil.rmtree(mgr.index_dir, ignore_errors=True)
-            mgr = IndexManager(target, index_dir=idx_dir)
-        elif _has_legacy_fts_schema(mgr):
-            click.echo("Index format is outdated (legacy FTS schema). Rebuilding...", err=True)
-            mgr.db.close()
-            shutil.rmtree(mgr.index_dir, ignore_errors=True)
-            mgr = IndexManager(target, index_dir=idx_dir)
-        elif not _has_micro_scale(mgr):
-            click.echo("Index format is outdated (missing micro chunks). Rebuilding...", err=True)
-            mgr.db.close()
-            shutil.rmtree(mgr.index_dir, ignore_errors=True)
-            mgr = IndexManager(target, index_dir=idx_dir)
-    _do_index(mgr)
+    mgr = _ensure_index_cli(
+        target,
+        idx_dir=idx_dir,
+        embeddings=True,
+        embed_scales=("micro",),
+        verbose=verbose,
+    )
+    stats = mgr.db.stats()
+    click.echo(f"Files: {stats['files']}")
+    click.echo(
+        f"Chunks: {stats['chunks']} "
+        f"(micro={stats['micro_chunks']}, fine={stats['fine_chunks']}, coarse={stats['coarse_chunks']})"
+    )
+    click.echo(f"Embedded: {stats['embedded_chunks']}")
     mgr.db.close()
-
-
-def _do_index(mgr: IndexManager, embeddings: bool = True) -> None:
-    """Run the full indexing pipeline with progress output."""
-    from tqdm import tqdm
-
-    click.echo(f"Indexing {mgr.target}...")
-
-    with tqdm(desc="Ingesting", unit="file") as pbar:
-        def progress(i, total, name):
-            pbar.total = total
-            pbar.update(1)
-            pbar.set_postfix_str(name[:40])
-
-        result = mgr.ingest(progress_callback=progress)
-
-    click.echo(f"  Files: {result['files']}")
-    click.echo(f"  Micro chunks: {result['micro_chunks']}")
-    click.echo(f"  Fine chunks: {result['fine_chunks']}")
-    click.echo(f"  Coarse chunks: {result['coarse_chunks']}")
-
-    if result["errors"]:
-        click.echo(f"  Errors: {len(result['errors'])}", err=True)
-        for fpath, err in result["errors"]:
-            click.echo(f"    {fpath}: {err}", err=True)
-
-    # Populate FTS folded column
-    from zeteo.search import populate_fts_folded
-
-    click.echo("  Populating FTS folded index...")
-    count = populate_fts_folded(mgr.db)
-    click.echo(f"  Folded: {count} chunks")
-
-    # Generate embeddings (micro scale) if available/enabled.
-    if embeddings:
-        try:
-            from zeteo.embed import embed_missing_chunks
-
-            click.echo("  Generating embeddings (micro)...")
-            embedded = embed_missing_chunks(mgr.db, scales=("micro",))
-            click.echo(f"  Embedded: {embedded} chunks")
-        except (ImportError, Exception) as e:
-            click.echo(f"  Embeddings skipped: {e}", err=True)
-    else:
-        click.echo("  Embeddings skipped (disabled).")
-
-    click.echo("Done.")
 
 
 @main.command()
@@ -585,35 +521,31 @@ def _do_index(mgr: IndexManager, embeddings: bool = True) -> None:
 @click.option("--index-dir", type=click.Path(), default=None, help="Override index directory location.")
 def status(path, index_dir):
     """Show index status for a path."""
+    from zeteo.chunker import ChunkingConfig
     from zeteo.index import IndexManager
+    from zeteo.indexing import expected_dense_model_id, index_issue
 
     target = Path(path).resolve()
     idx_dir = Path(index_dir) if index_dir else None
-    mgr = IndexManager(target, index_dir=idx_dir)
+    chunker = "hybrid_atomic"
+    chunking_cfg = ChunkingConfig()
+    mgr = IndexManager(target, index_dir=idx_dir, chunking_config=chunking_cfg, chunker=chunker)
 
     if not mgr.index_dir.exists():
         click.echo("No index found.")
-        return
-
-    if _has_outdated_manifest(mgr):
-        click.echo(f"Index: {mgr.index_dir}")
-        click.echo(f"Target: {mgr.target}")
-        click.echo("Format: outdated (version mismatch; run rebuild)")
-        return
-    if _has_legacy_uncompressed_db(mgr):
-        click.echo(f"Index: {mgr.index_dir}")
-        click.echo(f"Target: {mgr.target}")
-        click.echo("Format: outdated (legacy uncompressed DB; run rebuild)")
-        return
-    if _has_legacy_fts_schema(mgr):
-        click.echo(f"Index: {mgr.index_dir}")
-        click.echo(f"Target: {mgr.target}")
-        click.echo("Format: outdated (legacy FTS schema; run rebuild)")
+        mgr.db.close()
         return
 
     stats = mgr.db.stats()
     stale = mgr.is_stale()
-    has_micro = _has_micro_scale(mgr)
+    dense_want = expected_dense_model_id()
+    issue = index_issue(
+        mgr,
+        dense_model_id=dense_want,
+        chunking_config=chunking_cfg,
+        chunker=chunker,
+        require_micro=True,
+    )
 
     click.echo(f"Index: {mgr.index_dir}")
     click.echo(f"Target: {mgr.target}")
@@ -624,7 +556,11 @@ def status(path, index_dir):
     )
     click.echo(f"Embedded: {stats['embedded_chunks']}")
     click.echo(f"Stale: {'yes' if stale else 'no'}")
-    click.echo(f"Format: {'micro' if has_micro else 'outdated (run rebuild)'}")
+    if issue:
+        click.echo(f"Format: outdated ({issue}; run rebuild)")
+    else:
+        click.echo("Format: ok")
+        click.echo(f"Dense model (env): {dense_want!r}")
     mgr.db.close()
 
 
@@ -635,15 +571,20 @@ def rebuild(path, index_dir):
     """Rebuild the index from scratch."""
     import shutil
 
-    from zeteo.index import IndexManager
-
     target = Path(path).resolve()
     idx_dir = Path(index_dir) if index_dir else None
-    mgr = IndexManager(target, index_dir=idx_dir)
+    from zeteo.index import index_dir_for
 
-    if mgr.index_dir.exists():
-        shutil.rmtree(mgr.index_dir)
-        click.echo(f"Removed old index: {mgr.index_dir}")
+    actual = idx_dir or index_dir_for(target)
+    if actual.exists():
+        shutil.rmtree(actual)
+        click.echo(f"Removed old index: {actual}")
 
-    _do_index(mgr)
+    mgr = _ensure_index_cli(
+        target,
+        idx_dir=idx_dir,
+        embeddings=True,
+        embed_scales=("micro",),
+        verbose=True,
+    )
     mgr.db.close()

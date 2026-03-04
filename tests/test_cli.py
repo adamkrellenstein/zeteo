@@ -5,10 +5,7 @@ import tempfile
 from pathlib import Path
 
 from zeteo.cli import (
-    _has_micro_scale,
-    _has_legacy_uncompressed_db,
     _build_highlight_re,
-    _candidate_budget,
     _mode_defaults,
     _c,
     _format_result,
@@ -95,59 +92,11 @@ class TestHighlightRegex:
 
 
 class TestRetrievalDefaults:
-    def test_micro_scale_preferred(self):
-        class _DB:
-            @staticmethod
-            def list_scales():
-                return ["coarse", "fine", "micro"]
-
-        class _Mgr:
-            db = _DB()
-
-        assert _has_micro_scale(_Mgr()) is True
-
-    def test_old_index_without_micro(self):
-        class _DB:
-            @staticmethod
-            def list_scales():
-                return ["coarse", "fine"]
-
-        class _Mgr:
-            db = _DB()
-
-        assert _has_micro_scale(_Mgr()) is False
-
-    def test_legacy_uncompressed_db_detected(self, tmp_path):
-        db_path = tmp_path / "index.sqlite"
-        db_path.write_text("not real sqlite")
-
-        class _DB:
-            def __init__(self, path):
-                self.db_path = path
-
-        class _Mgr:
-            def __init__(self, path):
-                self.db = _DB(path)
-
-        assert _has_legacy_uncompressed_db(_Mgr(db_path)) is True
-
-    def test_compressed_db_not_legacy(self, tmp_path):
-        db_path = tmp_path / "index.sqlite"
-        db_path.with_suffix(".sqlite.zst").write_bytes(b"zst")
-
-        class _DB:
-            def __init__(self, path):
-                self.db_path = path
-
-        class _Mgr:
-            def __init__(self, path):
-                self.db = _DB(path)
-
-        assert _has_legacy_uncompressed_db(_Mgr(db_path)) is False
-
     def test_short_query_expands_candidate_budget(self):
-        assert _candidate_budget("Do I love her", 100) == 300
-        assert _candidate_budget("long descriptive query with many terms here", 250) == 250
+        from zeteo.pipeline import candidate_budget
+
+        assert candidate_budget("Do I love her", 100) == 300
+        assert candidate_budget("long descriptive query with many terms here", 250) == 250
 
     def test_mode_defaults_fast(self):
         assert _mode_defaults("fast") == (False, True, True, 100)

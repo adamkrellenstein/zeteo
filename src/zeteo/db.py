@@ -411,11 +411,17 @@ class ZeteoDB:
         column: str = "raw",
         limit: int = 100,
         scale: str | None = None,
+        *,
+        prefix: bool = False,
+        prefix_min_len: int = 6,
+        operator: str = "AND",
     ) -> list[tuple[int, float]]:
         """Search FTS5 index. Returns [(chunk_id, bm25_score), ...]."""
         conn = self.connect()
         if column not in ("raw", "folded"):
             raise ValueError(f"Invalid FTS column: {column}")
+        if operator not in ("AND", "OR"):
+            raise ValueError(f"Invalid operator: {operator!r}")
 
         # Strip stop words so common words don't dominate BM25 scoring.
         # "Do I love her" -> "love her" finds the passage accurately.
@@ -423,7 +429,15 @@ class ZeteoDB:
         terms = _WORD_RE.findall(stripped)
         if not terms:
             return []
-        match_expr = " ".join(f"{column}:{t}" for t in terms)
+        if prefix:
+            # SQLite FTS5 supports suffix '*' for prefix queries (e.g. Sprachspiel*).
+            # Keep it conservative so we don't explode matches on short/common words.
+            terms = [
+                (t + "*" if len(t) >= prefix_min_len and not t.isdigit() else t)
+                for t in terms
+            ]
+        joiner = " OR " if operator == "OR" else " "
+        match_expr = joiner.join(f"{column}:{t}" for t in terms)
         base_query = """
             SELECT chunks_fts.rowid AS chunk_id, bm25(chunks_fts) AS score
             FROM chunks_fts

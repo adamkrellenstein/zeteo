@@ -4,6 +4,7 @@ and computes Recall@k, MRR, and nDCG.
 
 Usage:
     uv run python eval/harness.py path/to/corpus [--mode bm25|hybrid|full] [--k 10]
+    uv run python eval/harness.py path/to/corpus --ensure-index
 """
 
 from __future__ import annotations
@@ -30,7 +31,12 @@ def _is_hit(r_start: int, r_end: int, exp_start: int, exp_end: int,
         return False
     overlap = overlap_end - overlap_start + 1
     exp_size = exp_end - exp_start + 1
-    return overlap / exp_size >= min_overlap
+    res_size = r_end - r_start + 1
+    # Use the smaller range as the denominator so micro-chunks that capture the
+    # exact anchor line(s) count as hits even when the gold range includes extra
+    # surrounding context. Still blocks huge chunks matching by accident.
+    denom = min(exp_size, res_size)
+    return overlap / denom >= min_overlap
 
 
 def recall_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: int) -> float:
@@ -63,13 +69,22 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
         return sum(rel / math.log2(i + 2) for i, rel in enumerate(relevances))
 
     top_k = results[:k]
-    gains = []
+    # Treat each expected range as a single "relevant item". Multiple retrieved
+    # chunks can overlap the same expected range (especially with overlapping
+    # chunking), but we only want to award credit once per expected range.
+    remaining = list(expected_ranges)
+    gains: list[float] = []
     for r in top_k:
-        relevant = any(
-            _is_hit(r["start_line"], r["end_line"], exp_start, exp_end)
-            for exp_start, exp_end in expected_ranges
-        )
-        gains.append(1.0 if relevant else 0.0)
+        hit_idx = None
+        for i, (exp_start, exp_end) in enumerate(remaining):
+            if _is_hit(r["start_line"], r["end_line"], exp_start, exp_end):
+                hit_idx = i
+                break
+        if hit_idx is None:
+            gains.append(0.0)
+        else:
+            gains.append(1.0)
+            remaining.pop(hit_idx)
 
     actual_dcg = dcg(gains)
     n_relevant = len(expected_ranges)
@@ -81,127 +96,67 @@ def ndcg_at_k(expected_ranges: list[tuple[int, int]], results: list[dict], k: in
     return actual_dcg / ideal_dcg
 
 
-@click.command()
-@click.argument("corpus_path", type=click.Path(exists=True))
-@click.option("--gold", default="eval/gold.jsonl", help="Path to gold.jsonl")
-@click.option("--mode", default="bm25", type=click.Choice(["bm25", "hybrid", "full"]))
-@click.option("-k", "--top-k", default=10)
-@click.option("--candidates", default=200)
-@click.option("--no-ensure-embeddings", is_flag=True, help="Disable embedding backfill during eval (hybrid/full).")
-@click.option("--timings", "show_timings", is_flag=True, help="Print per-stage timing summary.")
-@click.option("--min-recall", default=0.0, type=float, help="Exit with code 1 if avg Recall@k < this.")
-@click.option("--save", "save_path", default=None, type=click.Path(), help="Save per-query results to JSON.")
-@click.option("--compare", "compare_path", default=None, type=click.Path(exists=True), help="Compare against a previous results file.")
-@click.option("--verbose", is_flag=True)
-def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, show_timings, min_recall, save_path, compare_path, verbose):
-    """Run evaluation harness against the gold set."""
-    from zeteo.index import IndexManager
-    from zeteo.pipeline import SearchConfig, run_search
-
-    corpus = Path(corpus_path).resolve()
-    mgr = IndexManager(corpus)
-
-    if not mgr.index_dir.exists():
-        click.echo("Index not found. Run `zeteo index` first.", err=True)
-        sys.exit(1)
-    try:
-        from zeteo.db import SCHEMA_VERSION
-
-        manifest_path = mgr.index_dir / "manifest.json"
-        if not manifest_path.exists():
-            click.echo("Index format is outdated (missing manifest). Run `zeteo rebuild` first.", err=True)
-            sys.exit(1)
-        manifest = json.loads(manifest_path.read_text())
-        if int(manifest.get("version", -1)) != int(SCHEMA_VERSION):
-            click.echo("Index format is outdated (version mismatch). Run `zeteo rebuild` first.", err=True)
-            sys.exit(1)
-    except Exception:
-        click.echo("Index format is outdated (manifest unreadable). Run `zeteo rebuild` first.", err=True)
-        sys.exit(1)
-    db_path = mgr.index_dir / "index.sqlite"
-    zst_path = mgr.index_dir / "index.sqlite.zst"
-    if db_path.exists() and not zst_path.exists():
-        click.echo("Index format is outdated (legacy uncompressed DB). Run `zeteo rebuild` first.", err=True)
-        sys.exit(1)
-    try:
-        conn = mgr.db.connect()
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
-        ).fetchone()
-        if row and row["sql"] and ("content='chunks'" in row["sql"] or 'content="chunks"' in row["sql"]):
-            click.echo("Index format is outdated (legacy FTS schema). Run `zeteo rebuild` first.", err=True)
-            sys.exit(1)
-    except Exception:
-        pass
-    if "micro" not in set(mgr.db.list_scales()):
-        click.echo("Index format is outdated (missing micro chunks). Run `zeteo rebuild` first.", err=True)
-        sys.exit(1)
-
-    # Ensure folded column is populated (one-time).
-    try:
-        from zeteo.search import populate_fts_folded_missing
-
-        folded = populate_fts_folded_missing(mgr.db)
-        if folded and verbose:
-            click.echo(f"Backfilled folded FTS for {folded} chunks.")
-    except Exception:
-        pass
-
-    # Optionally backfill missing embeddings up-front for hybrid/full.
-    if mode in ("hybrid", "full") and not no_ensure_embeddings:
-        try:
-            from zeteo.embed import embed_missing_chunks
-
-            embedded = embed_missing_chunks(mgr.db, scales=("micro",))
-            if embedded and verbose:
-                click.echo(f"Embedded {embedded} micro chunks (backfill).")
-        except Exception as e:
-            if verbose:
-                click.echo(f"Embedding backfill unavailable: {e}", err=True)
-
-    # Load gold set
-    gold_path = Path(gold)
-    entries = []
+def load_gold(gold_path: Path) -> list[dict]:
+    entries: list[dict] = []
     for line in gold_path.read_text().strip().split("\n"):
+        if not line.strip():
+            continue
         entries.append(json.loads(line))
+    return entries
 
-    # Determine which files are in the index
-    indexed_files = {Path(f.path).name for f in mgr.db.list_files()}
 
-    # Filter gold entries to only those whose file is indexed
-    applicable = []
-    skipped_files = set()
+def filter_gold_to_index(entries: list[dict], indexed_files: set[str]) -> tuple[list[dict], set[str]]:
+    applicable: list[dict] = []
+    skipped_files: set[str] = set()
     for entry in entries:
         entry_file = entry.get("file", "")
         if entry_file and entry_file not in indexed_files:
             skipped_files.add(entry_file)
             continue
         applicable.append(entry)
+    return applicable, skipped_files
 
-    if skipped_files:
-        click.echo(f"Skipping {len(entries) - len(applicable)} entries (files not indexed: {', '.join(sorted(skipped_files))})")
 
-    click.echo(f"Evaluating {len(applicable)} queries (mode={mode}, k={top_k})")
-    click.echo(f"Index: {mgr.index_dir}\n")
-    retrieval_scales = ("micro",)
+def evaluate_gold(
+    db,
+    entries: list[dict],
+    *,
+    mode: str,
+    top_k: int,
+    candidates: int,
+    ensure_embeddings: bool,
+    bm25_scales: tuple[str, ...] = ("micro",),
+    dense_scales: tuple[str, ...] = ("micro",),
+    prev_results: dict | None = None,
+    verbose: bool = False,
+    printer=None,
+) -> tuple[dict, dict[str, list[float]], list[float], list[float], list[float], dict[str, dict[str, list[float]]]]:
+    """Evaluate the gold queries against an already-open DB.
 
-    # Load previous results for comparison
-    prev_results = {}
-    if compare_path:
-        prev_results = json.loads(Path(compare_path).read_text())
+    Returns:
+      - per_query_results: dict keyed by entry id
+      - timings_by_stage: dict[str, list[float]]
+      - all_recall, all_mrr, all_ndcg: dicts with a single key "all" mapping to lists
+      - per_tag: dict[tag -> {"recall": [...], "mrr": [...], "ndcg": [...]}]
+    """
+    from zeteo.pipeline import SearchConfig, run_search
 
-    # Track metrics
-    all_recall = []
-    all_mrr = []
-    all_ndcg = []
+    if printer is None:
+        printer = lambda *_args, **_kwargs: None  # noqa: E731
+
+    prev_results = prev_results or {}
+
+    all_recall: list[float] = []
+    all_mrr: list[float] = []
+    all_ndcg: list[float] = []
     per_tag: dict[str, dict[str, list[float]]] = {}
-    per_query_results = {}
+    per_query_results: dict = {}
     timings_by_stage: dict[str, list[float]] = {}
 
     def _add_timing(stage: str, value: float) -> None:
         timings_by_stage.setdefault(stage, []).append(float(value))
 
-    for entry in applicable:
+    for entry in entries:
         query = entry["query"]
         expected = [tuple(r) for r in entry["expect_lines"]]
         tags = entry.get("tags", [])
@@ -219,18 +174,20 @@ def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, show_
 
         config = SearchConfig(
             strategies=("folded",),
-            retrieval_scales=retrieval_scales,
+            bm25_scales=bm25_scales,
+            dense_scales=dense_scales,
             base_candidates=candidates,
             use_bm25=True,
             use_dense=mode in ("hybrid", "full"),
             use_li=mode == "full",
+            li_fallback=mode == "hybrid",
             ensure_folded=False,
-            ensure_embeddings=not no_ensure_embeddings,
+            ensure_embeddings=ensure_embeddings,
             dedup=True,
             diversify=False,
             limit=None,
         )
-        results, info = run_search(mgr.db, query, config)
+        results, info = run_search(db, query, config)
         results_dicts = _to_dicts(results)
         for stage, value in info.timings_sec.items():
             _add_timing(stage, float(value))
@@ -267,7 +224,106 @@ def main(corpus_path, gold, mode, top_k, candidates, no_ensure_embeddings, show_
                 diff = r_at_k - prev_r
                 if diff != 0:
                     delta = f"  ({'+' if diff > 0 else ''}{diff:.2f})"
-            click.echo(f"  [{status}] {entry_id}: R@{top_k}={r_at_k:.2f}  MRR={mrr_val:.2f}  nDCG={ndcg_val:.2f}{delta}")
+            printer(f"  [{status}] {entry_id}: R@{top_k}={r_at_k:.2f}  MRR={mrr_val:.2f}  nDCG={ndcg_val:.2f}{delta}")
+
+    return per_query_results, timings_by_stage, all_recall, all_mrr, all_ndcg, per_tag
+
+
+@click.command()
+@click.argument("corpus_path", type=click.Path(exists=True))
+@click.option("--index-dir", default=None, type=click.Path(), help="Override where the index is stored.")
+@click.option("--ensure-index/--no-ensure-index", default=True, help="Build/rebuild the index as needed before eval.")
+@click.option("--rebuild-index", is_flag=True, help="Delete and rebuild the index before eval.")
+@click.option("--gold", default="eval/gold.jsonl", help="Path to gold.jsonl")
+@click.option("--mode", default="bm25", type=click.Choice(["bm25", "hybrid", "full"]))
+@click.option("-k", "--top-k", default=10)
+@click.option("--candidates", default=200)
+@click.option("--no-ensure-embeddings", is_flag=True, help="Disable embedding backfill during eval (hybrid/full).")
+@click.option("--timings", "show_timings", is_flag=True, help="Print per-stage timing summary.")
+@click.option("--min-recall", default=0.0, type=float, help="Exit with code 1 if avg Recall@k < this.")
+@click.option("--save", "save_path", default=None, type=click.Path(), help="Save per-query results to JSON.")
+@click.option("--compare", "compare_path", default=None, type=click.Path(exists=True), help="Compare against a previous results file.")
+@click.option("--verbose", is_flag=True)
+def main(corpus_path, index_dir, ensure_index, rebuild_index, gold, mode, top_k, candidates, no_ensure_embeddings, show_timings, min_recall, save_path, compare_path, verbose):
+    """Run evaluation harness against the gold set."""
+    import shutil
+
+    from zeteo.index import IndexManager
+    from zeteo.indexing import expected_dense_model_id, ensure_index as ensure_index_fn, index_issue
+
+    corpus = Path(corpus_path).resolve()
+    idx_dir = Path(index_dir).resolve() if index_dir else None
+
+    if rebuild_index:
+        tmp = IndexManager(corpus, index_dir=idx_dir)
+        tmp.db.close()
+        shutil.rmtree(tmp.index_dir, ignore_errors=True)
+
+    embeddings = mode in ("hybrid", "full")
+
+    def _report(msg: str, err: bool = False) -> None:
+        if verbose or err:
+            click.echo(msg, err=err)
+
+    if ensure_index:
+        mgr = ensure_index_fn(
+            corpus,
+            index_dir=idx_dir,
+            embeddings=embeddings,
+            embed_scales=("micro",),
+            allow_incremental=True,
+            reporter=_report,
+        )
+    else:
+        mgr = IndexManager(corpus, index_dir=idx_dir)
+        if not mgr.index_dir.exists():
+            click.echo("Index not found. Use --ensure-index or run `zeteo index` first.", err=True)
+            sys.exit(1)
+        issue = index_issue(
+            mgr,
+            dense_model_id=expected_dense_model_id() if embeddings else None,
+            # When the user explicitly opts out of ensure_index, don't reject a
+            # perfectly usable index just because it was built with different
+            # chunking parameters or a different chunker (this harness is used
+            # for comparing those designs).
+            chunking_config=None,
+            chunker=None,
+            require_micro=True,
+        )
+        if issue is not None:
+            click.echo(f"Index format is outdated ({issue}). Use --ensure-index or run `zeteo rebuild` first.", err=True)
+            sys.exit(1)
+
+    # Load gold set
+    gold_path = Path(gold)
+    entries = load_gold(gold_path)
+
+    # Determine which files are in the index and filter gold accordingly.
+    indexed_files = {Path(f.path).name for f in mgr.db.list_files()}
+    applicable, skipped_files = filter_gold_to_index(entries, indexed_files)
+
+    if skipped_files:
+        click.echo(f"Skipping {len(entries) - len(applicable)} entries (files not indexed: {', '.join(sorted(skipped_files))})")
+
+    click.echo(f"Evaluating {len(applicable)} queries (mode={mode}, k={top_k})")
+    click.echo(f"Index: {mgr.index_dir}\n")
+
+    # Load previous results for comparison
+    prev_results = {}
+    if compare_path:
+        prev_results = json.loads(Path(compare_path).read_text())
+
+    per_query_results, timings_by_stage, all_recall, all_mrr, all_ndcg, per_tag = evaluate_gold(
+        mgr.db,
+        applicable,
+        mode=mode,
+        top_k=top_k,
+        candidates=candidates,
+        ensure_embeddings=not no_ensure_embeddings,
+        prev_results=prev_results,
+        verbose=verbose,
+        printer=click.echo,
+    )
 
     # Summary
     n = len(applicable)

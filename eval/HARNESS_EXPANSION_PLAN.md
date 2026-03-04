@@ -13,6 +13,7 @@ The goal is not to chase perfect metrics. The goal is to **catch regressions** a
 - ✅ Shared pipeline entry point (`zeteo.pipeline.run_search`) used by both CLI and harness.
 - ✅ Per-query timing + counters recorded (and saved when using `--save`).
 - ✅ Gold validator supports `anchors` for translation / paraphrase style entries.
+- ✅ Gold queries tightened to be corpus-level unambiguous (avoid “broad” queries that have many valid answers).
 - ⏳ Expand multilingual + orthography suites in `eval/gold.jsonl`.
 - ⏳ Add synthetic corpora generators for scale and edge cases.
 
@@ -20,11 +21,16 @@ The goal is not to chase perfect metrics. The goal is to **catch regressions** a
 
 `eval/harness.py` today:
 
-- Runs `eval/gold.jsonl` queries against an existing index.
+- Runs `eval/gold.jsonl` queries against a corpus (and can build/rebuild the index automatically).
 - Computes Recall@k, MRR, nDCG and basic per-tag averages.
 - Supports `--mode bm25|hybrid|full` and saving/comparing results.
-- Assumes the index already exists and is in the current format.
+- Can run with `--no-ensure-index` if you want to require a pre-built index.
 - Can print per-stage timing summaries via `--timings`.
+
+Related tooling:
+
+- `eval/sweep.py` runs multiple profiles (model + chunking + mode) and prints a comparison table.
+- `eval/inspect_gold.py` prints merged-context output for a single gold query under a chosen profile.
 
 This is useful, but it is not enough to validate multilingual search behavior or performance at scale.
 

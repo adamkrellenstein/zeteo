@@ -1,0 +1,29 @@
+[
+  {
+    "name": "bm25",
+    "mode": "bm25",
+    "chunker": "hybrid_atomic",
+    "candidates": 200,
+    "top_k": 10
+  },
+  {
+    "name": "bge-m3",
+    "mode": "hybrid",
+    "dense_model": "BAAI/bge-m3",
+    "chunker": "hybrid_atomic",
+    "candidates": 200,
+    "top_k": 10
+  },
+  {
+    "name": "minilm-en",
+    "mode": "hybrid",
+    "dense_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "chunker": "hybrid_atomic",
+    "candidates": 200,
+    "top_k": 10,
+    "chunking": {
+      "micro_target": 64,
+      "micro_overlap": 16
+    }
+  }
+]

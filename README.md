@@ -52,8 +52,9 @@ Output notes:
 - Lines prefixed with `>` are within a matched line range.
 - Lines prefixed with `~` are within a matched range that is **semantic-only**
   (common for cross-lingual queries where the exact query words don’t appear).
-- Query word highlighting is only applied when there is literal token overlap;
-  semantic-only hit lines are tinted instead.
+- Query word highlighting is only applied when there is literal token overlap.
+  When a hit is “semantic-only” (e.g. cross-lingual), the matched lines are
+  tinted instead.
 - When multiple results come from the same file and overlap in what would be
   shown, zeteo prints one merged context block to avoid repeated output.
 
@@ -65,10 +66,10 @@ Output notes:
 --json                 JSON output
 --mode PRESET          Search preset: fast|balanced|deep (default: balanced)
 --candidates N         Candidates per retrieval stage (higher = slower, better recall)
---expand STRATEGIES    Query expansion helpers: folded,translit (default: folded)
---no-bm25              Disable BM25 sparse retrieval
+--expand STRATEGIES    BM25 helpers: folded,translit (default: folded)
+--no-bm25              Disable word/phrase search (BM25)
 --no-dense             Disable semantic search (also disables cross-lingual retrieval)
---no-li                Disable the slow reranker used by deep mode
+--no-li                Disable the slow reranker (deep mode, and the multilingual fallback)
 --color auto|always|never  Color output (default: auto, on for TTY)
 --index-dir PATH       Override index directory location
 -v, --verbose          Verbose logging
@@ -84,40 +85,67 @@ Short queries (4 terms or fewer) automatically use at least 300 candidates to pr
 Practical guidance:
 
 - If you want *exact phrase / quote lookup*, start with `--mode fast`.
-- If you want *semantic search* (paraphrase, “same idea”, cross-lingual), use
-  the default `balanced`.
+- If you want *semantic search* (paraphrase, “same idea”, cross-lingual), use the
+  default `balanced`.
 - If `balanced` gets “close but not quite”, try `--mode deep` or bump
   `--candidates`.
 
 ### How it works
 
 ```
-query -> BM25 (micro chunks)           ─┐
-      -> Dense (micro chunks, optional)┼─ RRF fusion -> (optional LI rerank) -> dedup -> MMR -> results
+query -> BM25 (word search)    ─┐
+      -> Dense (embeddings)    ┼─ RRF fusion -> (optional rerank) -> cleanup -> results
 ```
 
-1. **Ingestion**: files are normalized (NFC, whitespace), chunked at three scales (micro ~96 tokens, fine ~512 tokens, coarse ~2048 tokens), and stored in SQLite with FTS5 and embedding BLOBs.
+1. **Ingestion**: files are decoded, minimally normalized (Unicode NFC + whitespace), split
+   into overlapping *chunks*, and stored in SQLite (FTS5 + embedding blobs).
 2. **Word search (BM25)**: fast “contains these words?” ranking over both:
    - `raw` text, and
    - a folded variant that strips accents/diacritics and normalizes common orthography
      (so `φύσις` matches `φυσις`, and `groß` matches `gross`).
-3. **Semantic search (dense)**: a multilingual embedding model (BGE-M3) that can match by meaning.
+3. **Semantic search (dense)**: a multilingual embedding model (default: BGE-M3) that can match by meaning. For eval/experiments you can override the model with `ZETEO_DENSE_MODEL`.
 4. **Merge**: results from the enabled retrievers are merged by rank (RRF).
-5. **Optional deep rerank**: `--mode deep` runs a slower second-pass scorer that can help on ambiguous queries.
-6. **Post-processing**: overlapping hits are collapsed; optional MMR reduces near-duplicates.
+5. **Optional rerank**:
+   - `--mode deep` runs a slower late-interaction scorer that can help with tricky semantic queries.
+   - `balanced` also has a small **multilingual fallback**: when BM25 finds *no* hits for a
+     short query (often because the query language doesn’t match the corpus), zeteo reranks a
+     small number of dense candidates with the slow scorer.
+6. **Cleanup**: overlapping hits are collapsed; optional MMR reduces near-duplicates.
+
+### Chunks (what they are, and why they matter)
+
+Search is only as good as the units you search over. zeteo indexes each file at three scales:
+
+- `micro`: “atomic” chunks used for retrieval (usually a paragraph, a numbered proposition, a short block).
+- `fine`: bigger context windows (a few paragraphs).
+- `coarse`: large section windows (used to provide context to the reranker).
+
+The chunker is **structural-first**: it tries to respect paragraph/section boundaries so embeddings
+aren’t diluted by unrelated text. If a segment is extremely large (no blank lines, OCR weirdness),
+zeteo falls back to overlapping sliding windows.
+
+For BM25, zeteo also retries with a conservative prefix query when exact matching finds nothing
+(e.g. `Sprachspiel` → `Sprachspiele`), which helps with inflected forms.
+
+If BM25 still finds nothing, zeteo relaxes the query from “all terms must match” to
+“any term may match” so extra context words don’t turn into “No results”
+(e.g. `Saint Paul` can still match passages that only say `Paul`).
 
 Notes on scores:
 
 - Different score types aren’t directly comparable; they’re mainly for debugging.
 - Only the *ordering* matters for “which result is better”.
 
-Indexes live as sibling dotfiles: `./corpus/` produces `./.corpus.zeteo/index.sqlite.zst` (zstd-compressed, ~50% smaller). Use `--index-dir` to override.
+Indexes live as sibling dot-directories: `./corpus/` produces `./.corpus.zeteo/`.
+The SQLite DB is stored compressed as `index.sqlite.zst` (zstd). Use `--index-dir` to override.
 
 ### Incremental indexing
 
 Re-running `zeteo index` or searching a previously-indexed path checks mtimes first (fast), then sha256 for changed files. Only changed files are re-chunked and re-embedded.
 
 zeteo does not preserve legacy index formats. If it detects an outdated layout (for example, missing `micro` chunks or a legacy uncompressed DB), it deletes that index and rebuilds in place.
+
+The index manifest also records the dense embedding model id. If you change `ZETEO_DENSE_MODEL` and run a dense search, zeteo rebuilds the index so chunk embeddings and query embeddings stay compatible.
 
 ## Eval
 
@@ -127,6 +155,8 @@ uv run python eval/harness.py /path/to/corpus --mode bm25 --verbose # BM25 basel
 uv run python eval/harness.py /path/to/corpus --mode hybrid         # BM25 + dense
 uv run python eval/harness.py /path/to/corpus --mode full           # full pipeline
 uv run python eval/harness.py /path/to/corpus --mode hybrid --timings  # per-stage timing breakdown
+uv run python eval/sweep.py /path/to/corpus --profiles eval/profiles.json  # compare multiple profiles
+uv run python eval/inspect_gold.py /path/to/corpus witt-saint-paul --profile bge-m3  # qualitative inspection
 ```
 
 Gold set is in `eval/gold.jsonl`. Metrics: Recall@k, MRR, nDCG.
